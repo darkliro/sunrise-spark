@@ -1,0 +1,943 @@
+# lucko/spark parity ledger for sunrise-spark.
+#
+# Upstream oracle: /tmp/upstream-spark on pc-fixe (lucko/spark master,
+# commit 2f9add047ecd10fefaba2868489e8d73d5fa5782, 2026-12-08).
+# Full reasoning: PARITY_AUDIT.md. Execution order: MASTERPLAN.md.
+#
+# status: "done" | "partial" | "todo" | "platform"
+# coverage score: done = 1, partial = 0.5, todo = 0, platform = 0
+# "platform" means the upstream mechanism has no Rust equivalent and the entry
+# documents the substitute or the explicit unsupported error. It never means
+# "silently skipped".
+#
+# `tests` is evidence, not a plan: a row may only list test names that exist in
+# the tree today, so every "done" and "platform" row has at least one entry and
+# every "todo" row has `tests = []`. `files` points at the code that carries the
+# row today, not at the file a future wave is expected to add.
+
+# ============================================================================
+# 1. Wave 1 - Foundations (rolling stats, tick windows, formatting, monitors,
+#    tick monitor, stack trie, command parsing)
+# ============================================================================
+
+[[feature]]
+id = "stats.rolling_duration"
+category = "stats"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/RollingAverage.java:19-110"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-A"
+files = ["src/stats.rs"]
+semantics = ["fixed-window", "running-total", "evict-oldest", "empty-window-zero"]
+tests = ["window_wraps", "mean_after_eviction", "empty_window_is_zero"]
+notes = "ArrayDeque semantics: push, evict past window, keep O(1) mean. Value type is f64 ms."
+
+[[feature]]
+id = "stats.percentiles"
+category = "stats"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/RollingAverage.java:96-112"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-A"
+files = ["src/stats.rs"]
+semantics = ["nearest-rank", "median", "p95", "copy-then-sort", "empty-window-zero", "percentile-bounds-check"]
+tests = ["median_even_count", "p95_nearest_rank", "percentile_out_of_range_errors"]
+notes = "spark uses ceil(p*(n-1)), not interpolation. median = percentile(0.5)."
+
+[[feature]]
+id = "stats.weighted_tps"
+category = "stats"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/SparkTickStatistics.java:187-222"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-A"
+files = ["src/stats.rs"]
+semantics = ["time-weighted", "seed-at-20-tps", "per-sample-duration", "rolling-sum"]
+tests = ["seed_blends_with_first_samples", "weighted_not_arithmetic", "window_rollover"]
+notes = "PaperMC formula: total = sum(sample*elapsed), avg = total / sum(elapsed). Seeds each slot with 20 TPS over 1 s."
+
+[[feature]]
+id = "stats.summary_type"
+category = "stats"
+upstream = "spark-api/src/main/java/me/lucko/spark/api/statistic/misc/DoubleAverageInfo.java"
+status = "done"
+weight = 1
+wave = 1
+owner = "W1-A"
+files = ["src/stats.rs"]
+semantics = ["mean", "min", "max", "median", "p95"]
+tests = ["summary_from_window_matches_individual_getters"]
+notes = "Serde-friendly snapshot used by formatting, health report and exports."
+
+[[feature]]
+id = "tick.tps_windows"
+category = "tick"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/SparkTickStatistics.java:49-107"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-B"
+files = ["src/tick.rs"]
+semantics = ["sample-every-20-ticks", "5s-10s-1m-5m-15m", "non-monotonic-clock-guard"]
+tests = ["samples_only_on_interval", "steady_20_tps", "slow_tick_lowers_all_windows", "non_monotonic_clock_is_ignored"]
+notes = "diff <= 0 is ignored (SparkTickStatistics.java:91-94), never divides."
+
+[[feature]]
+id = "tick.duration_windows"
+category = "tick"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/SparkTickStatistics.java:60-62,112-125,156-176"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-B"
+files = ["src/tick.rs"]
+semantics = ["10s-1m-5m", "duration-supported-flag", "none-when-unsupported"]
+tests = ["no_durations_without_reporter", "durations_after_ticks", "window_sizes_200_1200_6000"]
+notes = "Duration windows are TPS*10, TPS*60, TPS*300 samples. Unsupported must return None, not zeros."
+
+[[feature]]
+id = "tick.event_contract"
+category = "tick"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/tick/{TickHook,TickReporter,TickStatistics}.java"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-B"
+files = ["src/tick.rs"]
+semantics = ["tick-index-callback", "optional-duration", "multi-subscriber", "unsubscribe"]
+tests = ["subscribers_receive_every_tick", "unsubscribe_stops_delivery"]
+notes = "Host pushes TickEvent; statistics are subscribers, never polled."
+
+[[feature]]
+id = "tick.target_budget"
+category = "tick"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/TickStatistics.java:19-55"
+status = "done"
+weight = 1
+wave = 1
+owner = "W1-B"
+files = ["src/tick.rs"]
+semantics = ["target-tps", "max-ideal-tick-ms", "configurable"]
+tests = ["target_budget"]
+notes = "Defaults 20 TPS / 50 ms; formats and health use it for colour thresholds."
+
+[[feature]]
+id = "format.tps"
+category = "format"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/StatisticFormatter.java:39-52"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-C"
+files = ["src/format.rs"]
+semantics = ["cap-at-target", "star-when-above", "green-yellow-red-thresholds", "two-decimals"]
+tests = ["above_target_prefixed_and_capped", "colour_bands_at_90_and_80_percent", "tps_two_decimals"]
+notes = "Thresholds: >0.9 target green, >0.8 yellow, else red."
+
+[[feature]]
+id = "format.durations"
+category = "format"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/StatisticFormatter.java:54-76"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-C"
+files = ["src/format.rs"]
+semantics = ["min-median-p95-max", "one-decimal", "budget-relative-colour"]
+tests = ["duration_line_shape", "red_at_budget", "yellow_at_80_percent_budget"]
+notes = "'a/b/c/d' single line, dot-separated colour segments in the reply model."
+
+[[feature]]
+id = "format.cpu"
+category = "format"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/StatisticFormatter.java:78-110"
+status = "done"
+weight = 1
+wave = 1
+owner = "W1-C"
+files = ["src/format.rs"]
+semantics = ["percent-one-decimal", "colour-bands-90-65", "ping-rtt-bands-200-100"]
+tests = ["cpu_bands", "ping_rounds_up", "ping_bands"]
+notes = "Ping RTT uses ceil to whole ms."
+
+[[feature]]
+id = "format.units"
+category = "format"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/FormatUtil.java"
+status = "done"
+weight = 1
+wave = 1
+owner = "W1-C"
+files = ["src/format.rs"]
+semantics = ["bytes-binary-units", "percent", "seconds-human", "ms-human"]
+tests = ["bytes_boundaries", "seconds_plural", "percent_precision"]
+notes = "Shared by health, heap and command output; no locale dependence."
+
+[[feature]]
+id = "monitor.cpu.process_system"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/cpu/CpuMonitor.java:37-183"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-D"
+files = ["src/monitor/cpu.rs"]
+semantics = ["process-cpu", "system-cpu", "normalised-across-cores", "linux-proc-stat", "process-stat"]
+tests = ["parse_proc_stat", "parse_proc_self_stat", "normalise_by_core_count", "first_sample_is_none"]
+notes = "Linux: /proc/self/stat for process, /proc/stat for system; delta over time. Normalise 0..1 like spark."
+
+[[feature]]
+id = "monitor.cpu.rolling"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/cpu/CpuMonitor.java:46-51,136-176"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-D"
+files = ["src/monitor/cpu.rs"]
+semantics = ["1hz-poll", "10s-1m-15m", "six-averages"]
+tests = ["poll_feeds_all_windows", "averages_converge"]
+notes = "One poller, six RollingAverage windows; same for system and process."
+
+[[feature]]
+id = "monitor.memory.system"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/memory/{SystemMemoryInfo,MemoryMonitor}.java"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-D"
+files = ["src/monitor/memory.rs"]
+semantics = ["rss", "virtual", "total-physical", "available", "swap", "allocation-rate"]
+tests = ["parse_proc_meminfo", "meminfo_falls_back_without_mem_available", "rss_from_status", "rate_from_deltas"]
+notes = "No heap/non-heap split in Rust; map to rss/virtual and allocator counters when present."
+
+[[feature]]
+id = "monitor.disk.usage"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/disk/DiskUsage.java:31-71"
+status = "done"
+weight = 1
+wave = 1
+owner = "W1-D"
+files = ["src/monitor/disk.rs"]
+semantics = ["used-bytes", "total-bytes", "statvfs"]
+tests = ["used_not_greater_than_total", "errors_are_reported"]
+notes = "statvfs on the host's working directory."
+
+[[feature]]
+id = "monitor.net.interfaces"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/net/NetworkMonitor.java:56-147"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-D"
+files = ["src/monitor/net.rs"]
+semantics = ["per-interface", "rx-tx-bytes", "rx-tx-packets", "rolling-averages", "linux-proc-net-dev"]
+tests = ["parse_proc_net_dev", "delta_per_second", "skip_loopback_flag"]
+notes = "Rates from counter deltas; spark reports both totals and averages."
+
+[[feature]]
+id = "monitor.tick.setup_phase"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/TickMonitor.java:60-172"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-E"
+files = ["src/monitor/tick.rs"]
+semantics = ["setup-120-ticks", "baseline-average", "publish-max-min-avg", "then-monitoring", "gc-reset"]
+tests = ["no_reports_during_setup", "baseline_after_120_ticks"]
+notes = "SETUP counts wall time between ticks; the pause hook zeroes lastTickTime."
+
+[[feature]]
+id = "monitor.tick.predicates"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/ReportPredicate.java:19-90"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-E"
+files = ["src/monitor/tick.rs"]
+semantics = ["percentage-change-gt", "duration-gt", "ignore-faster-than-average", "default-100-percent"]
+tests = ["fast_tick_never_reported", "percentage_predicate_boundary", "duration_predicate_boundary"]
+notes = "Both predicates return false when increaseFromAvg <= 0."
+
+[[feature]]
+id = "monitor.tick.report"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/TickMonitor.java:174-195"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-E"
+files = ["src/monitor/tick.rs"]
+semantics = ["tick-number", "duration-ms", "percent-increase", "start-message"]
+tests = ["report_line_matches_spark_shape", "tick_number_is_relative_to_monitor_start", "decimal_matches_java_shape"]
+notes = "Tick numbers are counted from monitor start, not server start."
+
+[[feature]]
+id = "monitor.tick.gc_correlation"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/tick/TickMonitor.java:196-215"
+status = "done"
+weight = 1
+wave = 1
+owner = "W1-E"
+files = ["src/monitor/tick.rs"]
+semantics = ["long-pause-event", "named-cause", "still-reports-tick"]
+tests = ["reset_on_pause_event", "pause_event_annotates_tick"]
+notes = "Substitute for GC notifications: host publishes PauseEvent { cause, duration }."
+
+[[feature]]
+id = "sampler.trie"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/node/{AbstractNode,ThreadNode,StackTraceNode}.java"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-F"
+files = ["src/sampler/trie.rs"]
+semantics = ["thread-root", "frame-keyed-children", "stable-order", "merge-equal-frames", "sample-times"]
+tests = ["equal_stacks_merge", "child_order_is_deterministic", "frame_identity_includes_module", "frame_identity_includes_file_and_line", "deep_stack_is_bounded"]
+notes = "Frame key: (module, symbol, file, line). Bounded: collapse below threshold on export, not on insert."
+
+[[feature]]
+id = "sampler.window_slices"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/window/ProfilingWindowUtils.java:37-63"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-F"
+files = ["src/sampler/trie.rs"]
+semantics = ["60s-windows", "per-window-sample-array", "window-prune", "remove-empty-windows"]
+tests = ["sample_lands_in_correct_window", "prune_removes_dead_branches", "prune_history_drops_old_windows"]
+notes = "spark stores repeated double times per node; window adjustment is random +/-30s to avoid lockstep."
+
+[[feature]]
+id = "sampler.aggregation"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/aggregator/AbstractDataAggregator.java"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-F"
+files = ["src/sampler/trie.rs"]
+semantics = ["insert-stack", "insert-inclusive-time", "thread-group-key", "concurrent-safe-or-owned"]
+tests = ["inclusive_time_sums_to_total", "grouping_merges_threads", "grouping_strips_pool_suffixes", "as_one_groups_every_thread"]
+notes = "Keep aggregation single-writer; the sampler thread owns the trie and exports a snapshot."
+
+[[feature]]
+id = "command.arguments"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/Arguments.java"
+status = "done"
+weight = 3
+wave = 1
+owner = "W1-G"
+files = ["src/command/parse.rs"]
+semantics = ["positionals", "long-flags", "repeatable-flags", "typed-getters", "absent-sentinels", "unknown-flag-error"]
+tests = ["flag_with_value", "flag_value_joins_tokens", "repeatable_flag", "bool_flag_has_no_value", "missing_value_errors", "unknown_flag_errors", "positional_order", "flag_names_are_case_insensitive"]
+notes = "spark returns -1 / empty set for absent typed flags; we return Option/empty vec and let callers apply defaults."
+
+[[feature]]
+id = "command.tabcomplete"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/tabcomplete/{TabCompleter,CompletionSupplier}.java"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-G"
+files = ["src/command/parse.rs"]
+semantics = ["positional-candidates", "flag-name-candidates", "prefix-match", "already-used-excluded"]
+tests = ["completes_subcommands", "excludes_used_flags", "empty_input_lists_all", "completes_flag_prefix"]
+notes = "Pure function over the same grammar as parsing."
+
+[[feature]]
+id = "command.reply_model"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/{CommandResponseHandler,CommandSender}.java"
+status = "done"
+weight = 2
+wave = 1
+owner = "W1-G"
+files = ["src/command/parse.rs"]
+semantics = ["reply", "reply-prefixed", "broadcast", "toned-segments", "clickable-links"]
+tests = ["broadcast_flag_propagates", "tone_segments_preserved"]
+notes = "Transport-agnostic: text + tone per segment; the host renders colour and clicks."
+
+# ============================================================================
+# 2. Wave 2 - Sampler engine and exports
+# ============================================================================
+
+[[feature]]
+id = "sampler.settings"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerSettings.java:19-63"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-A"
+files = ["src/sampler/settings.rs"]
+semantics = ["interval", "selector", "grouper", "auto-end", "background", "ignore-sleeping", "ticks-over"]
+tests = []
+notes = "One struct + builder; units documented per mode (us vs bytes)."
+
+[[feature]]
+id = "sampler.modes"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerMode.java:29-83"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-A"
+files = ["src/sampler/settings.rs"]
+semantics = ["execution", "allocation-unsupported", "lock-unsupported", "default-intervals"]
+tests = []
+notes = "Execution only. Allocation/lock must error with Error::Unsupported, never fall back to execution."
+
+[[feature]]
+id = "sampler.thread_selector"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/ThreadDumper.java:66-241"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-A"
+files = ["src/sampler/threads.rs"]
+semantics = ["all", "specific-names", "regex-case-insensitive", "thread-id-lookup"]
+tests = []
+notes = "Rust threads have names, not stable ids; id is (tid) from /proc or std::thread::ThreadId debug string."
+
+[[feature]]
+id = "sampler.thread_grouper"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/ThreadGrouper.java:82-183"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-A"
+files = ["src/sampler/threads.rs"]
+semantics = ["by-name", "by-pool", "as-one", "pool-suffix-strip"]
+tests = []
+notes = "spark pattern ^(.*?)[-# ]+(?:\\d+|\\(#?\\d+\\))$; apply the same to Rust pool threads like sunrise-worker-3."
+
+[[feature]]
+id = "sampler.stack_source"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/java/JavaSampler.java:62-130"
+status = "todo"
+weight = 3
+wave = 2
+owner = "W2-B"
+files = ["src/sampler/source.rs"]
+semantics = ["stack-source-trait", "thread-enumeration", "sample-rate", "replay-fixture-source", "perf-script-ingest"]
+tests = []
+notes = "In-process SIGPROF source lands behind this trait; the replay source is what unit tests use. perf script ingestion is the async-profiler analogue."
+
+[[feature]]
+id = "sampler.engine_selection"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/{SamplerType,SamplerBuilder}.java:111-186"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-B"
+files = ["src/sampler/source.rs"]
+semantics = ["in-process-preferred", "external-perf-optional", "explicit-force", "unsupported-error"]
+tests = []
+notes = "No async-profiler download fallback; selection is explicit and logged."
+
+[[feature]]
+id = "sampler.lifecycle"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/AbstractSampler.java:55-183"
+status = "todo"
+weight = 3
+wave = 2
+owner = "W2-C"
+files = ["src/sampler/runner.rs"]
+semantics = ["start", "stop", "cancel", "auto-end", "future-result", "window-rotate"]
+tests = []
+notes = "Cancellation is explicit and produces no export."
+
+[[feature]]
+id = "sampler.only_ticks_over"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerBuilder.java:120-140"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-C"
+files = ["src/sampler/runner.rs"]
+semantics = ["tick-threshold", "drop-samples-outside-long-ticks", "requires-duration"]
+tests = []
+notes = "spark's TickedJavaDataAggregator; equivalent gating happens at insert time."
+
+[[feature]]
+id = "sampler.background"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/BackgroundSamplerManager.java:29-126"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-C"
+files = ["src/sampler/runner.rs"]
+semantics = ["background-sampler", "replace-on-new-start", "failure-marker", "rolling-history"]
+tests = []
+notes = "Config persistence is engine.config (W4-C); runner exposes the hooks."
+
+[[feature]]
+id = "sampler.container"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerContainer.java:19-70"
+status = "todo"
+weight = 1
+wave = 2
+owner = "W2-C"
+files = ["src/sampler/runner.rs"]
+semantics = ["single-active", "compare-and-set", "stop-active"]
+tests = []
+notes = "Mirrors spark's CAS semantics so concurrent command handlers cannot double-start."
+
+[[feature]]
+id = "sampler.export_folded"
+category = "sampler"
+upstream = "extension (spark has no folded output; sunrise-perf export --folded does)"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-D"
+files = ["src/sampler/export/folded.rs"]
+semantics = ["one-line-per-stack", "thread-prefix", "count-suffix", "inferno-compatible"]
+tests = []
+notes = "Explicit extension: needed for CI and inferno; not upstream parity."
+
+[[feature]]
+id = "sampler.export_json"
+category = "sampler"
+upstream = "extension (spark viewer consumes protobuf; no JSON export upstream)"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-D"
+files = ["src/sampler/export/json.rs"]
+semantics = ["flamegraph-json-tree", "per-window-times", "metadata", "stable-schema"]
+tests = []
+notes = "d3-flame-graph shaped: {name, value, children}. Schema versioned."
+
+[[feature]]
+id = "sampler.export_flamegraph"
+category = "sampler"
+upstream = "extension (viewer draws the graph online)"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-D"
+files = ["src/sampler/export/flamegraph.rs"]
+semantics = ["self-contained-svg", "width-proportional", "collapsed-depth-limit", "escape-labels"]
+tests = []
+notes = "Offline artifact for bug reports; no JS, no external assets."
+
+[[feature]]
+id = "sampler.proto_model"
+category = "sampler"
+upstream = "spark-common/src/main/proto/spark/spark_sampler.proto:10-110"
+status = "todo"
+weight = 3
+wave = 2
+owner = "W2-E"
+files = ["src/sampler/export/proto.rs"]
+semantics = ["prost-derive-messages", "same-field-tags", "thread-node-times", "children-refs", "metadata"]
+tests = []
+notes = "Derive prost::Message on structs mirroring the proto; no protoc, no build.rs. Same wire format means spark.lucko.me can open the output."
+
+[[feature]]
+id = "sampler.export_proto"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/node/exporter/{NodeExporter,AbstractNodeExporter}.java"
+status = "todo"
+weight = 3
+wave = 2
+owner = "W2-E"
+files = ["src/sampler/export/proto.rs"]
+semantics = ["build-sampler-data", "time-window-stats", "class-sources-optional", "gzip-wrapper"]
+tests = []
+notes = "This is the parity path: our capture must be accepted by the upstream viewer."
+
+[[feature]]
+id = "sampler.upload"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/BytebinClient.java"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-E"
+files = ["src/sampler/export/proto.rs"]
+semantics = ["opt-in-only", "post-bytes", "return-url", "save-to-file-alternative", "never-automatic"]
+tests = []
+notes = "Off by default: a profiling payload leaves the machine only on explicit command. Never reuse sunrise telemetry consent."
+
+[[feature]]
+id = "sampler.window_statistics"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/window/WindowStatisticsCollector.java:19-317"
+status = "todo"
+weight = 2
+wave = 2
+owner = "W2-F"
+files = ["src/sampler/windows.rs"]
+semantics = ["per-60s-window", "tps", "mspt", "cpu", "players", "window-start-times"]
+tests = []
+notes = "Lets the viewer correlate a 60 s spike with the right window."
+
+[[feature]]
+id = "sampler.gc_baseline"
+category = "sampler"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/AbstractSampler.java:119-127"
+status = "todo"
+weight = 1
+wave = 2
+owner = "W2-F"
+files = ["src/sampler/windows.rs"]
+semantics = ["baseline-delta", "allocator-counters-when-available"]
+tests = []
+notes = "JVM GC counters do not exist. The delta shape is planned for the sampler windows file; nothing is wired yet, so this is still todo rather than a documented substitute."
+
+# ============================================================================
+# 3. Wave 3 - Ping, GC, health report, world census, metrics, activity, heap
+# ============================================================================
+
+[[feature]]
+id = "monitor.ping"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/ping/PingStatistics.java:36-140"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-A"
+files = ["src/monitor/ping.rs"]
+semantics = ["15min-window", "10s-query", "per-player-rtt", "online-only", "host-supplied-samples"]
+tests = []
+notes = "Rust server owns the connection RTT; crate aggregates, never measures network itself."
+
+[[feature]]
+id = "monitor.ping_summary"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/ping/PingSummary.java"
+status = "todo"
+weight = 1
+wave = 3
+owner = "W3-A"
+files = ["src/monitor/ping.rs"]
+semantics = ["min-median-p95-max", "insufficient-data"]
+tests = []
+notes = "Matches format.ping thresholds."
+
+[[feature]]
+id = "monitor.gc"
+category = "monitor"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/monitor/memory/{GarbageCollectionMonitor,GarbageCollectorStatistics}.java"
+status = "platform"
+weight = 2
+wave = 3
+owner = "W3-A"
+files = ["src/command/misc.rs"]
+semantics = ["no-gc-in-rust", "allocator-stats-substitute", "explicit-unsupported"]
+tests = ["gc_prints_not_applicable", "gcmonitor_errors"]
+notes = "No collector counts/time. Expose allocator counters if the host provides them; /spark gc says 'not applicable' rather than printing zeros."
+
+[[feature]]
+id = "health.report"
+category = "health"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/HealthModule.java:226-500"
+status = "todo"
+weight = 3
+wave = 3
+owner = "W3-B"
+files = ["src/health.rs"]
+semantics = ["tps", "durations", "cpu", "memory", "disk", "system", "census", "text-and-struct"]
+tests = []
+notes = "One struct assembled from monitors; text rendering is a separate function so both CLI and upload share it."
+
+[[feature]]
+id = "health.upload"
+category = "health"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/HealthModule.java:250-300"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-B"
+files = ["src/health.rs"]
+semantics = ["opt-in-upload", "platform-statistics-proto", "world-statistics-proto"]
+tests = []
+notes = "Same opt-in rule as sampler.upload."
+
+[[feature]]
+id = "health.live_dashboard"
+category = "health"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/ws/HealthReportViewerSocket.java"
+status = "todo"
+weight = 1
+wave = 3
+owner = "W3-B"
+files = ["src/health.rs"]
+semantics = ["websocket-stream", "1hz-samples", "client-count"]
+tests = []
+notes = "Depends on a WS transport the host owns; the crate only produces frames."
+
+[[feature]]
+id = "world.counts"
+category = "world"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/platform/world/WorldInfoProvider.java:19-80"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-C"
+files = ["src/world/census.rs"]
+semantics = ["entity-counts-by-type", "chunk-count", "block-entity-counts", "per-dimension", "host-provided"]
+tests = []
+notes = "Trait the server implements; the crate never walks level data itself."
+
+[[feature]]
+id = "world.chunks"
+category = "world"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/platform/world/WorldStatisticsProvider.java:53-140"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-C"
+files = ["src/world/census.rs"]
+semantics = ["chunk-coordinates", "entity-counts-per-chunk", "region-grouping", "proto-shape"]
+tests = []
+notes = "Region = 32x32 chunks, matching spark's viewer grouping."
+
+[[feature]]
+id = "world.regions"
+category = "world"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/platform/world/WorldStatisticsProvider.java:101-116"
+status = "todo"
+weight = 1
+wave = 3
+owner = "W3-C"
+files = ["src/world/census.rs"]
+semantics = ["region-coordinate", "chunk-list", "entity-totals"]
+tests = []
+notes = "Negative chunk coordinates must floor-divide, not truncate."
+
+[[feature]]
+id = "world.hotspots"
+category = "world"
+upstream = "extension (spark ships a census; it ranks nothing)"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-C"
+files = ["src/world/census.rs"]
+semantics = ["top-n-chunks-by-entities", "top-n-by-block-entities", "optional-tick-attribution", "stable-ties"]
+tests = []
+notes = "Explicit extension requested in the brief. Inputs come from world.counts plus an optional per-chunk cost the host reports."
+
+[[feature]]
+id = "metrics.series"
+category = "metrics"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/metric/{Metrics,MetricSeries}.java:41-70"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-D"
+files = ["src/metrics.rs"]
+semantics = ["1h-retention", "10s-interval", "delta-encoded-timestamps", "per-series"]
+tests = []
+notes = "Mirrors spark's wire shape so proto export carries charts."
+
+[[feature]]
+id = "metrics.tiers"
+category = "metrics"
+upstream = "extension (sunrise-perf health tiers: docs/perf-platform.md 3.6)"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-D"
+files = ["src/metrics.rs"]
+semantics = ["1s-600", "10s-360", "60s-1440", "15min-672", "constant-memory"]
+tests = []
+notes = "Explicit extension aligned with the existing Sunrise perf platform, not with spark."
+
+[[feature]]
+id = "activity.log"
+category = "admin"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/activitylog/{Activity,ActivityLog}.java"
+status = "todo"
+weight = 1
+wave = 3
+owner = "W3-E"
+files = ["src/activity.rs"]
+semantics = ["append-entry", "url-or-file", "creator-and-time", "retention-expiry", "paginated"]
+tests = []
+notes = "Records who profiled what and where the artifact went."
+
+[[feature]]
+id = "heap.summary"
+category = "heap"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/heapdump/HeapDumpSummary.java"
+status = "platform"
+weight = 1
+wave = 3
+owner = "W3-E"
+files = ["src/command/misc.rs"]
+semantics = ["no-class-histogram", "allocator-census-substitute"]
+tests = ["heapsummary_errors"]
+notes = "Rust has no class histogram. `/spark heapsummary` reports Error::Unsupported until heap.alloc_census lands."
+
+[[feature]]
+id = "heap.dump"
+category = "heap"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/heapdump/HeapDump.java"
+status = "platform"
+weight = 1
+wave = 3
+owner = "W3-E"
+files = ["src/command/misc.rs"]
+semantics = ["no-hprof", "explicit-unsupported"]
+tests = ["heapdump_errors"]
+notes = "Return Error::Unsupported; a core dump is not a heap dump and must not be substituted silently."
+
+[[feature]]
+id = "heap.alloc_census"
+category = "heap"
+upstream = "extension (Rust allocator-level substitute for heap.summary)"
+status = "todo"
+weight = 2
+wave = 3
+owner = "W3-E"
+files = ["src/heap.rs"]
+semantics = ["allocator-stats-trait", "rss-virtual", "per-tag-census-optional", "delta-since-start"]
+tests = []
+notes = "Host supplies jemalloc/mimalloc stats if available; crate only shapes and diffs them."
+
+# ============================================================================
+# 4. Wave 4 - Command modules, engine, config
+# ============================================================================
+
+[[feature]]
+id = "commands.tps_cpu"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/HealthModule.java:127-168"
+status = "done"
+weight = 2
+wave = 4
+owner = "W4-A"
+files = ["src/command/misc.rs"]
+semantics = ["tps-5-windows", "durations-2-windows", "cpu-3-windows", "system-and-process"]
+tests = ["output_has_five_tps_values", "cpu_section_present"]
+notes = "Exact line shape from spark, rendered through format.rs."
+
+[[feature]]
+id = "commands.health"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/HealthModule.java:82-125"
+status = "done"
+weight = 2
+wave = 4
+owner = "W4-A"
+files = ["src/command/misc.rs"]
+semantics = ["health-show", "show-memory", "show-network", "upload-unsupported", "dashboard-unsupported"]
+tests = ["health_report_lists_subsystems", "show_flags_select_sections", "dashboard_without_transport_errors", "unknown_health_subcommand_errors"]
+notes = "Bare `health` and `health show` render the report locally because this crate owns no upload transport; `upload` and `dashboard` return Error::Unsupported. health.report (W3-B) is still todo, so the report is the subset built from the wave-1 monitors."
+
+[[feature]]
+id = "commands.tickmonitor"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/TickMonitoringModule.java:52-96"
+status = "done"
+weight = 2
+wave = 4
+owner = "W4-A"
+files = ["src/command/misc.rs"]
+semantics = ["toggle", "threshold-pct", "threshold-ms", "broadcast-reports"]
+tests = ["second_invocation_disables", "threshold_flag_selects_predicate", "enabling_announces_on_next_tick", "invalid_thresholds_error"]
+notes = "Reports flow out of on_tick and the host broadcasts them; disabling replies broadcastPrefixed like spark. `--without-gc` has no meaning here because pauses are host-published events."
+
+[[feature]]
+id = "commands.profiler"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/SamplerModule.java:78-330"
+status = "todo"
+weight = 3
+wave = 4
+owner = "W4-B"
+files = ["src/command/misc.rs", "src/sampler/runner.rs"]
+semantics = ["info", "start", "stop", "cancel", "open", "all-start-flags", "comment", "save-to-file"]
+tests = []
+notes = "The largest module: flag validation, background replacement, export props."
+
+[[feature]]
+id = "commands.gc_heap"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/{GcMonitoringModule,HeapAnalysisModule}.java"
+status = "done"
+weight = 1
+wave = 4
+owner = "W4-B"
+files = ["src/command/misc.rs"]
+semantics = ["gc-not-applicable", "gcmonitor-unsupported", "heapsummary-to-census", "heapdump-unsupported"]
+tests = ["gc_prints_not_applicable", "gcmonitor_errors", "heapsummary_errors", "heapdump_errors"]
+notes = "Degrades explicitly, per the platform entries."
+
+[[feature]]
+id = "commands.ping_activity"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/modules/{HealthModule,ActivityLogModule}.java"
+status = "done"
+weight = 1
+wave = 4
+owner = "W4-B"
+files = ["src/command/misc.rs"]
+semantics = ["ping-player", "ping-summary", "activity-page"]
+tests = ["ping_unknown_player", "activity_empty_log"]
+notes = "Small modules merged into one file to keep the lane narrow."
+
+[[feature]]
+id = "commands.root_dispatch"
+category = "command"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/command/{Command,CommandManager}.java"
+status = "done"
+weight = 2
+wave = 4
+owner = "W4-B"
+files = ["src/command/misc.rs"]
+semantics = ["alias-table", "subcommand-routing", "permission-check", "unknown-subcommand-help"]
+tests = ["aliases_resolve", "unknown_subcommand_lists_help", "bare_command_lists_help"]
+notes = "Alias table lives in lead-owned command/mod.rs; this entry is misc::dispatch, called by the engine, which owns the subsystem handles."
+
+[[feature]]
+id = "engine.orchestrator"
+category = "engine"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/SparkPlatform.java:70-208"
+status = "done"
+weight = 3
+wave = 4
+owner = "W4-C"
+files = ["src/engine.rs", "tests/integration.rs"]
+semantics = ["enable-disable", "subsystem-ownership", "tick-fanout", "command-entry"]
+tests = ["enable_wires_every_subsystem", "disable_stops_reports", "pause_is_reported_only_while_armed", "end_to_end_slow_tick_alert", "slow_tick_is_detected_and_reported", "tps_and_health_commands_answer_from_fed_ticks"]
+notes = "The only place that owns all subsystems; every other module stays pure. Shutdown flushing is host-side: the host drains reports and persists captures itself."
+
+[[feature]]
+id = "engine.config"
+category = "engine"
+upstream = "spark-common/src/main/java/me/lucko/spark/common/util/config/{Configuration,JsonFileConfiguration,RuntimeConfiguration}.java"
+status = "todo"
+weight = 2
+wave = 4
+owner = "W4-C"
+files = ["src/engine.rs", "tests/integration.rs"]
+semantics = ["json-file-config", "runtime-overrides", "background-profiler-keys", "defaults"]
+tests = []
+notes = "Keys: backgroundProfiler, backgroundProfilerEngine, backgroundProfilerInterval, backgroundProfilerThreadGrouper, backgroundProfilerThreadDumper."

@@ -1,0 +1,547 @@
+//! `/spark` dispatch: TPS, tick monitor, health and the degrade paths.
+//!
+//! Ports the routing in spark's `CommandManager` plus the read-only command
+//! modules. JVM-only families (`gcmonitor`, `heapsummary`, `heapdump`) answer
+//! with an explicit [`crate::Error::Unsupported`] instead of pretending to
+//! measure something.
+
+use crate::command::{USAGE, canonical_subcommand};
+use crate::engine::SparkEngine;
+use crate::monitor::cpu::CPU_WINDOWS;
+use crate::monitor::tick::ReportPredicate;
+use crate::{
+    CommandReply, CommandRequest, Error, ReplyLine, StatWindow, Tone, format, format::units,
+};
+
+/// Routes one parsed `/spark` request against the engine's subsystems.
+pub fn dispatch(engine: &mut SparkEngine, request: &CommandRequest) -> CommandReply {
+    let mut reply = CommandReply::new();
+    let Some(sub) = request.sub.as_deref() else {
+        push_help(&mut reply);
+        return reply;
+    };
+    if sub == "help" {
+        push_help(&mut reply);
+        return reply;
+    }
+
+    match canonical_subcommand(sub) {
+        Some("tps") => push_tps(engine, &mut reply),
+        Some("tickmonitor") => push_tickmonitor(engine, request, &mut reply),
+        Some("health") => push_health(engine, request, &mut reply),
+        Some("gc") => {
+            if sub.starts_with("gcmonitor") {
+                push_error(&mut reply, Error::Unsupported("GC monitoring"));
+            } else {
+                reply.push(ReplyLine::toned(
+                    "GC monitoring is not applicable on this platform.",
+                    Tone::Bad,
+                ));
+            }
+        }
+        Some("heapsummary") => push_error(&mut reply, Error::Unsupported("heap summary")),
+        Some("heapdump") => push_error(&mut reply, Error::Unsupported("heap dump")),
+        Some("ping") => push_ping(request, &mut reply),
+        Some("activity") => {
+            reply.push(ReplyLine::text("Activity log is empty."));
+        }
+        Some("profiler") => push_error(&mut reply, Error::Unsupported("stack sampling")),
+        Some(_) | None => {
+            reply.push(ReplyLine::toned(
+                format!("Unknown subcommand '{sub}'."),
+                Tone::Bad,
+            ));
+            push_help(&mut reply);
+        }
+    }
+    reply
+}
+
+fn push_tps(engine: &SparkEngine, reply: &mut CommandReply) {
+    let stats = engine.stats();
+    let target = stats.target_tps();
+
+    reply.push(ReplyLine::text("TPS from last 5s, 10s, 1m, 5m, 15m:"));
+    let mut segments = vec![(" ".to_owned(), Tone::Default)];
+    for (index, window) in StatWindow::TPS.into_iter().enumerate() {
+        if index > 0 {
+            segments.push((", ".to_owned(), Tone::Gray));
+        }
+        append_line(&mut segments, format::tps(stats.tps(window), target));
+    }
+    reply.push(ReplyLine::Segments(segments));
+    reply.push(ReplyLine::Empty);
+
+    if stats.duration_supported() {
+        reply.push(ReplyLine::text(
+            "Tick durations (min/med/95%ile/max ms) from last 10s, 1m:",
+        ));
+        let mut segments = vec![(" ".to_owned(), Tone::Default)];
+        if let Some(summary) = stats.duration(StatWindow::Sec10) {
+            append_line(
+                &mut segments,
+                format::durations(&summary, stats.ideal_tick_ms()),
+            );
+        }
+        segments.push((";  ".to_owned(), Tone::Gray));
+        if let Some(summary) = stats.duration(StatWindow::Min1) {
+            append_line(
+                &mut segments,
+                format::durations(&summary, stats.ideal_tick_ms()),
+            );
+        }
+        reply.push(ReplyLine::Segments(segments));
+        reply.push(ReplyLine::Empty);
+    }
+
+    reply.push(ReplyLine::text("CPU usage from last 10s, 1m, 15m:"));
+    push_cpu_line(reply, "system", |window| {
+        engine.cpu().system_average(window)
+    });
+    push_cpu_line(reply, "process", |window| {
+        engine.cpu().process_average(window)
+    });
+}
+
+fn push_cpu_line(reply: &mut CommandReply, label: &str, average: impl Fn(StatWindow) -> f64) {
+    let mut segments = vec![(" ".to_owned(), Tone::Default)];
+    for (index, window) in CPU_WINDOWS.into_iter().enumerate() {
+        if index > 0 {
+            segments.push((", ".to_owned(), Tone::Gray));
+        }
+        append_line(&mut segments, format::cpu(average(window)));
+    }
+    segments.push((format!("  ({label})"), Tone::Gray));
+    reply.push(ReplyLine::Segments(segments));
+}
+
+fn push_tickmonitor(engine: &mut SparkEngine, request: &CommandRequest, reply: &mut CommandReply) {
+    if engine.tick_monitor_active() {
+        engine.disable_tick_monitor();
+        reply.broadcast = true;
+        reply.push(ReplyLine::toned("Tick monitor disabled.", Tone::Gold));
+        return;
+    }
+
+    let predicate = if let Some(raw) = request.flag("threshold") {
+        match raw.parse::<f64>() {
+            Ok(threshold) => ReportPredicate::percentage(threshold),
+            Err(_) => {
+                push_error(
+                    reply,
+                    Error::InvalidArgument(format!("invalid threshold '{raw}'")),
+                );
+                return;
+            }
+        }
+    } else if let Some(raw) = request.flag("threshold-tick") {
+        match raw.parse::<f64>() {
+            Ok(threshold) => ReportPredicate::duration(threshold),
+            Err(_) => {
+                push_error(
+                    reply,
+                    Error::InvalidArgument(format!("invalid threshold-tick '{raw}'")),
+                );
+                return;
+            }
+        }
+    } else {
+        ReportPredicate::default()
+    };
+
+    engine.enable_tick_monitor(predicate);
+}
+
+fn push_ping(request: &CommandRequest, reply: &mut CommandReply) {
+    let players = request.flag_all("player");
+    if players.is_empty() {
+        reply.push(ReplyLine::text(
+            "Ping data is not available on this platform.",
+        ));
+        return;
+    }
+    for player in players {
+        reply.push(ReplyLine::text(format!(
+            "Ping data is not available for '{player}'."
+        )));
+    }
+}
+
+fn push_health(engine: &SparkEngine, request: &CommandRequest, reply: &mut CommandReply) {
+    // Bare `health` renders the report locally; this crate owns no upload transport.
+    match request.positionals.first().map(String::as_str) {
+        None | Some("show") => push_health_report(engine, request, reply),
+        Some("upload") => push_error(reply, Error::Unsupported("health upload")),
+        Some("dashboard") => push_error(reply, Error::Unsupported("health live dashboard")),
+        Some(other) => push_error(
+            reply,
+            Error::InvalidArgument(format!("unknown health subcommand '{other}'")),
+        ),
+    }
+}
+
+fn push_health_report(engine: &SparkEngine, request: &CommandRequest, reply: &mut CommandReply) {
+    let stats = engine.stats();
+    reply.push(ReplyLine::toned("Server Health Report", Tone::Gold));
+    reply.push(ReplyLine::text(format!(
+        "TPS (5s): {}",
+        format::tps(stats.tps(StatWindow::Sec5), stats.target_tps()).plain()
+    )));
+
+    match engine.memory().latest() {
+        Some(memory) => {
+            reply.push(ReplyLine::text(format!(
+                "Memory: {} used of {} (RSS {})",
+                units::bytes(memory.used_physical as i64),
+                units::bytes(memory.total_physical as i64),
+                units::bytes(memory.rss as i64)
+            )));
+            if request.has_flag("memory") {
+                reply.push(ReplyLine::text(format!(
+                    "Swap: {} used of {}",
+                    units::bytes(memory.used_swap as i64),
+                    units::bytes(memory.total_swap as i64)
+                )));
+                reply.push(ReplyLine::text(format!(
+                    "Virtual: {}",
+                    units::bytes(memory.virtual_size as i64)
+                )));
+            }
+        }
+        None => {
+            reply.push(ReplyLine::text("Memory: unavailable"));
+        }
+    }
+
+    if request.has_flag("network") {
+        let network = engine.net().averages();
+        if network.is_empty() {
+            reply.push(ReplyLine::text("Network: unavailable"));
+        } else {
+            for (name, rates) in network {
+                reply.push(ReplyLine::text(format!(
+                    "Network {name}: {}/s in, {}/s out",
+                    units::bytes(rates.rx_bytes_per_sec as i64),
+                    units::bytes(rates.tx_bytes_per_sec as i64)
+                )));
+            }
+        }
+    }
+
+    match engine.disk().latest() {
+        Some(disk) => {
+            reply.push(ReplyLine::text(format!(
+                "Disk: {} used of {}",
+                units::bytes(disk.used as i64),
+                units::bytes(disk.total as i64)
+            )));
+        }
+        None => {
+            reply.push(ReplyLine::text("Disk: unavailable"));
+        }
+    }
+}
+
+fn push_help(reply: &mut CommandReply) {
+    reply.push(ReplyLine::text(USAGE));
+    reply.push(ReplyLine::text(
+        "  tps            View TPS, tick durations and CPU usage",
+    ));
+    reply.push(ReplyLine::text(
+        "  tickmonitor    Toggle slow-tick reporting",
+    ));
+    reply.push(ReplyLine::text(
+        "  health         Show the server health report (show|upload)",
+    ));
+    reply.push(ReplyLine::text("  ping           Player ping statistics"));
+    reply.push(ReplyLine::text("  activity       Show the activity log"));
+    reply.push(ReplyLine::text("  help           Show this help"));
+}
+
+fn push_error(reply: &mut CommandReply, error: Error) {
+    reply.push(ReplyLine::toned(error.to_string(), Tone::Bad));
+}
+
+fn append_line(segments: &mut Vec<(String, Tone)>, line: ReplyLine) {
+    match line {
+        ReplyLine::Text(text) => segments.push((text, Tone::Default)),
+        ReplyLine::Toned(text, tone) => segments.push((text, tone)),
+        ReplyLine::Segments(parts) => segments.extend(parts),
+        ReplyLine::Empty => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::command::parse;
+    use crate::monitor::memory;
+    use crate::monitor::net::NetworkCounters;
+    use crate::monitor::tick::Report;
+    use crate::{CommandRequest, TickEvent};
+
+    fn request(args: &[&str]) -> CommandRequest {
+        let mut input = vec!["spark".to_owned()];
+        input.extend(args.iter().map(|arg| (*arg).to_owned()));
+        parse::parse(&input).unwrap()
+    }
+
+    fn engine() -> SparkEngine {
+        let mut engine = SparkEngine::new();
+        for index in 0..=200 {
+            engine.on_tick(TickEvent {
+                index,
+                started: index * 50_000_000,
+                duration: Some(50.0),
+            });
+        }
+        engine
+    }
+
+    fn polled_engine() -> SparkEngine {
+        const MEMINFO: &str = "\
+MemTotal:       16324548 kB
+MemAvailable:    8000000 kB
+SwapTotal:       2000000 kB
+SwapFree:        1500000 kB
+";
+        const STATUS: &str = "\
+VmSize:\t  2048000 kB
+VmRSS:\t   512000 kB
+";
+
+        let mut engine = engine();
+        let info = memory::parse_proc_meminfo(MEMINFO);
+        let process = memory::parse_status(STATUS);
+        engine.memory_mut().observe(0, info, process);
+
+        let counters = |rx: u64| {
+            BTreeMap::from([(
+                "eth0".to_owned(),
+                NetworkCounters {
+                    rx_bytes: rx,
+                    tx_bytes: rx,
+                    ..NetworkCounters::default()
+                },
+            )])
+        };
+        engine.net_mut().observe(0, counters(1_000));
+        engine.net_mut().observe(1_000_000_000, counters(2_000));
+        engine.disk_mut().poll().unwrap();
+        engine
+    }
+
+    fn text(reply: CommandReply) -> String {
+        reply.into_lines().join("\n")
+    }
+
+    #[test]
+    fn output_has_five_tps_values() {
+        let mut engine = engine();
+        let reply = engine.dispatch(&request(&["tps"]));
+        let lines = reply.into_lines();
+        assert_eq!(lines[0], "TPS from last 5s, 10s, 1m, 5m, 15m:");
+        assert_eq!(lines[1].matches("20.0").count(), 5, "{}", lines[1]);
+    }
+
+    #[test]
+    fn cpu_section_present() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["cpu"])));
+        assert!(output.contains("CPU usage from last 10s, 1m, 15m:"));
+        assert!(output.contains("(system)"));
+        assert!(output.contains("(process)"));
+    }
+
+    #[test]
+    fn second_invocation_disables() {
+        let mut engine = engine();
+        engine.dispatch(&request(&["tickmonitor"]));
+        assert!(engine.tick_monitor_active());
+        let reply = engine.dispatch(&request(&["tickmonitor"]));
+        assert!(!engine.tick_monitor_active());
+        assert!(reply.broadcast);
+        assert_eq!(reply.into_lines()[0], "Tick monitor disabled.");
+    }
+
+    #[test]
+    fn enabling_announces_on_next_tick() {
+        let mut engine = engine();
+        let reply = engine.dispatch(&request(&["tickmonitor", "--threshold-tick", "80"]));
+        assert!(reply.lines.is_empty(), "reports flow through on_tick");
+        let reports = engine.on_tick(TickEvent {
+            index: 201,
+            started: 201 * 50_000_000,
+            duration: Some(50.0),
+        });
+        assert!(matches!(reports.as_slice(), [Report::Started { .. }]));
+        assert!(
+            reports[0].lines()[0]
+                .plain()
+                .contains("Tick monitor started.")
+        );
+    }
+
+    #[test]
+    fn threshold_flag_selects_predicate() {
+        let mut engine = engine();
+        engine.dispatch(&request(&["tickmonitor", "--threshold-tick", "80"]));
+        assert_eq!(
+            engine.tick_monitor_predicate(),
+            Some(ReportPredicate::duration(80.0))
+        );
+        engine.disable_tick_monitor();
+
+        engine.dispatch(&request(&["tickmonitor", "--threshold", "50"]));
+        assert_eq!(
+            engine.tick_monitor_predicate(),
+            Some(ReportPredicate::percentage(50.0))
+        );
+    }
+
+    #[test]
+    fn invalid_thresholds_error() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["tickmonitor", "--threshold", "abc"])));
+        assert!(output.contains("invalid threshold 'abc'"));
+        assert!(!engine.tick_monitor_active());
+
+        let output = text(engine.dispatch(&request(&["tickmonitor", "--threshold-tick", "nope"])));
+        assert!(output.contains("invalid threshold-tick 'nope'"));
+        assert!(!engine.tick_monitor_active());
+    }
+
+    #[test]
+    fn gc_prints_not_applicable() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["gc"])));
+        assert!(output.contains("not applicable"));
+    }
+
+    #[test]
+    fn gcmonitor_errors() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["gcmonitor"])));
+        assert!(output.contains("not supported on this platform: GC monitoring"));
+    }
+
+    #[test]
+    fn heapdump_errors() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["heapdump"])));
+        assert!(output.contains("not supported on this platform"));
+        assert!(output.contains("heap dump"));
+    }
+
+    #[test]
+    fn heapsummary_errors() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["heapsummary"])));
+        assert!(output.contains("not supported on this platform: heap summary"));
+    }
+
+    #[test]
+    fn profiler_reports_unsupported() {
+        let mut engine = engine();
+        for args in [
+            vec!["profiler"],
+            vec!["profiler", "start"],
+            vec!["sampler", "info"],
+        ] {
+            let output = text(engine.dispatch(&request(&args)));
+            assert!(
+                output.contains("not supported on this platform: stack sampling"),
+                "{args:?}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_report_lists_subsystems() {
+        let mut engine = polled_engine();
+        let output = text(engine.dispatch(&request(&["health"])));
+        assert!(output.contains("Server Health Report"));
+        assert!(output.contains("TPS (5s):"));
+        assert!(output.contains("Memory:"));
+        assert!(output.contains("RSS"));
+        assert!(output.contains("Disk:"));
+        assert!(!output.contains("Network"), "network needs the flag");
+        assert!(!output.contains("Swap:"), "swap needs the memory flag");
+    }
+
+    #[test]
+    fn show_flags_select_sections() {
+        let mut engine = polled_engine();
+        let bare = text(engine.dispatch(&request(&["health", "show"])));
+        assert!(!bare.contains("Swap:"));
+        assert!(!bare.contains("Network"));
+
+        let detailed =
+            text(engine.dispatch(&request(&["health", "show", "--memory", "--network"])));
+        assert!(detailed.contains("Swap:"), "{detailed}");
+        assert!(detailed.contains("Virtual:"));
+        assert!(detailed.contains("Network eth0:"), "{detailed}");
+    }
+
+    #[test]
+    fn dashboard_without_transport_errors() {
+        let mut engine = engine();
+        for subcommand in ["upload", "dashboard"] {
+            let output = text(engine.dispatch(&request(&["health", subcommand])));
+            assert!(
+                output.contains("not supported on this platform: health"),
+                "{subcommand}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_health_subcommand_errors() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["health", "bogus"])));
+        assert!(output.contains("unknown health subcommand 'bogus'"));
+    }
+
+    #[test]
+    fn ping_unknown_player() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["ping", "--player", "Notch"])));
+        assert_eq!(output, "Ping data is not available for 'Notch'.");
+
+        let output = text(engine.dispatch(&request(&["ping"])));
+        assert_eq!(output, "Ping data is not available on this platform.");
+    }
+
+    #[test]
+    fn activity_empty_log() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["activity"])));
+        assert_eq!(output, "Activity log is empty.");
+    }
+
+    #[test]
+    fn aliases_resolve() {
+        let mut engine = engine();
+        let cpu = text(engine.dispatch(&request(&["cpu"])));
+        assert!(cpu.contains("TPS from last"));
+        let health = text(engine.dispatch(&request(&["healthreport"])));
+        assert!(health.contains("Server Health Report"));
+    }
+
+    #[test]
+    fn unknown_subcommand_lists_help() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["bogus"])));
+        assert!(output.contains("Unknown subcommand 'bogus'."));
+        assert!(output.contains(USAGE));
+    }
+
+    #[test]
+    fn bare_command_lists_help() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&[])));
+        assert!(output.contains(USAGE));
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "sunrise-spark"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "PolyForm-Shield-1.0.0"
+description = "spark-parity performance diagnostics (tick stats, tick alerts, sampling, census, /spark commands) for Rust Minecraft servers"
+publish = false
+
+[features]
+default = []
+# Spark viewer compatibility: emits the upstream `SamplerData` protobuf.
+# No protoc and no build script; the messages are `prost::Message` derives that
+# mirror `spark-common/src/main/proto/spark/spark_sampler.proto` field tags.
+proto = ["dep:prost", "dep:prost-types", "dep:flate2"]
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+prost = { version = "0.14", optional = true }
+prost-types = { version = "0.14", optional = true }
+flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
+
+# The seam pre-declares the dependencies each Wave-1..4 lane consumes, so no
+# worker ever edits this manifest. Until the lanes land, cargo reports them as
+# unused; that is expected during the skeleton window.
+[lints.cargo]
+unused_dependencies = "allow"
