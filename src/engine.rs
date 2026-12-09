@@ -7,15 +7,21 @@
 //! or a world. Sampling and polling threads belong to the host, which calls
 //! [`SparkEngine::record_sample`] and [`SparkEngine::poll_monitors`].
 
+use std::time::Instant;
+
 use crate::command::misc;
 use crate::monitor::cpu::CpuMonitor;
 use crate::monitor::disk::DiskMonitor;
 use crate::monitor::memory::MemoryMonitor;
 use crate::monitor::net::NetworkMonitor;
 use crate::monitor::tick::{Report, ReportPredicate, TickMonitor};
+use crate::sampler::runner::{ProfileResult, ProfilerInfo, SamplerRunner};
+use crate::sampler::settings::SamplerSettings;
+use crate::sampler::source::StackSource;
 use crate::sampler::trie::{Frame, SampleTree};
+use crate::sampler::windows::WindowSample;
 use crate::tick::TickStatistics;
-use crate::{CommandReply, CommandRequest, Nanos, TARGET_TPS, TickEvent};
+use crate::{CommandReply, CommandRequest, Millis, Nanos, StatWindow, TARGET_TPS, TickEvent};
 
 /// Baseline length spark uses before a tick monitor starts reporting.
 pub const DEFAULT_TICK_MONITOR_BASELINE_TICKS: u32 = 120;
@@ -39,7 +45,7 @@ impl Default for EngineConfig {
 }
 
 /// The crate's top-level handle: every subsystem, no transport.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SparkEngine {
     config: EngineConfig,
     stats: TickStatistics,
@@ -50,6 +56,8 @@ pub struct SparkEngine {
     memory: MemoryMonitor,
     disk: DiskMonitor,
     net: NetworkMonitor,
+    profiler: SamplerRunner,
+    epoch: Instant,
 }
 
 impl Default for SparkEngine {
@@ -75,6 +83,8 @@ impl SparkEngine {
             memory: MemoryMonitor::new(),
             disk: DiskMonitor::new(),
             net: NetworkMonitor::new(),
+            profiler: SamplerRunner::new(),
+            epoch: Instant::now(),
             config,
         }
     }
@@ -129,6 +139,74 @@ impl SparkEngine {
     pub fn record_sample(&mut self, thread: &str, stack: &[Frame], window: u32, weight: f64) {
         self.sample_tree
             .insert_thread(thread, stack, window, weight);
+    }
+
+    /// Installs the stack source the next `/spark profiler start` uses.
+    pub fn install_stack_source(&mut self, source: Box<dyn StackSource>) {
+        self.profiler.install_source(source);
+    }
+
+    /// Starts the profiler with the installed source.
+    pub fn start_profiler(&mut self, settings: SamplerSettings) -> crate::Result<()> {
+        self.profiler.start(settings, self.now_ms())
+    }
+
+    /// Pulls one sample through the active profiler.
+    ///
+    /// An auto-ended run returns its snapshot and replaces the engine tree.
+    pub fn poll_profiler(
+        &mut self,
+        at: Nanos,
+        tick_duration: Option<Millis>,
+    ) -> crate::Result<Option<ProfileResult>> {
+        let result = self.profiler.poll(at as f64 / 1_000_000.0, tick_duration)?;
+        if let Some(profile) = &result {
+            self.sample_tree = profile.tree.clone();
+        }
+        Ok(result)
+    }
+
+    /// Stops the profiler, records the closing window and returns the snapshot.
+    pub fn stop_profiler(&mut self) -> crate::Result<ProfileResult> {
+        let mspt = self.stats.duration(StatWindow::Min1);
+        let sample = WindowSample {
+            tps: self.stats.tps(StatWindow::Min1),
+            mspt_median: mspt.map(|summary| summary.median).unwrap_or(0.0),
+            mspt_max: mspt.map(|summary| summary.max).unwrap_or(0.0),
+            cpu_process: self.cpu.process_average(StatWindow::Min1),
+            cpu_system: self.cpu.system_average(StatWindow::Min1),
+            ..WindowSample::default()
+        };
+        let result = self.profiler.stop(self.now_ms(), sample)?;
+        self.sample_tree = result.tree.clone();
+        Ok(result)
+    }
+
+    /// Cancels the profiler without producing a snapshot.
+    pub fn cancel_profiler(&mut self) -> crate::Result<()> {
+        self.profiler.cancel()
+    }
+
+    /// Live profiler state, or `None` when idle.
+    pub fn profiler_info(&self) -> Option<ProfilerInfo> {
+        self.profiler.info(self.now_ms())
+    }
+
+    /// Records a host-supplied stack into the active profiler.
+    pub fn record_profiler_sample(
+        &mut self,
+        thread: &str,
+        stack: &[Frame],
+        window: u32,
+        tick_duration: Option<Millis>,
+    ) -> crate::Result<()> {
+        let sample = crate::sampler::source::ThreadSample::new(0, thread, stack.to_vec());
+        self.profiler
+            .record_in_window(sample, window, tick_duration)
+    }
+
+    fn now_ms(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64() * 1000.0
     }
 
     /// Runs the 1 Hz monitor poll the host schedules.
@@ -283,5 +361,72 @@ mod tests {
             }
         }
         assert!(reported);
+    }
+
+    #[test]
+    fn profiler_requires_a_source() {
+        let mut engine = SparkEngine::new();
+        let error = engine
+            .start_profiler(SamplerSettings::default())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::Error::Unsupported("stack sampling source")
+        ));
+        assert!(engine.profiler_info().is_none());
+    }
+
+    #[test]
+    fn profiler_lifecycle_with_replay_source() {
+        use crate::sampler::source::ReplaySource;
+
+        let mut engine = SparkEngine::new();
+        engine.install_stack_source(Box::new(ReplaySource::from_stacks(vec![vec![Frame::new(
+            "app", "run",
+        )]])));
+        engine.start_profiler(SamplerSettings::default()).unwrap();
+        assert!(engine.profiler_info().is_some());
+
+        engine.poll_profiler(0, Some(50.0)).unwrap();
+        let result = engine.stop_profiler().unwrap();
+        assert_eq!(result.samples, 1);
+        assert_eq!(engine.sample_tree().len(), 1);
+        assert!(engine.profiler_info().is_none());
+    }
+
+    #[test]
+    fn profiler_auto_end_replaces_tree() {
+        use crate::sampler::source::ReplaySource;
+
+        let mut engine = SparkEngine::new();
+        engine.install_stack_source(Box::new(ReplaySource::from_stacks(vec![vec![Frame::new(
+            "app", "run",
+        )]])));
+        engine
+            .start_profiler(SamplerSettings::default().with_timeout_ms(1))
+            .unwrap();
+        engine.poll_profiler(0, Some(50.0)).unwrap();
+        let finished = engine
+            .poll_profiler(1_000_000_000, Some(50.0))
+            .unwrap()
+            .expect("auto-ended profile");
+        assert!(!finished.background);
+        assert_eq!(finished.samples, 1);
+        assert_eq!(engine.sample_tree().len(), 1);
+    }
+
+    #[test]
+    fn profiler_cancel_keeps_engine_tree_empty() {
+        use crate::sampler::source::ReplaySource;
+
+        let mut engine = SparkEngine::new();
+        engine.install_stack_source(Box::new(ReplaySource::from_stacks(vec![vec![Frame::new(
+            "app", "run",
+        )]])));
+        engine.start_profiler(SamplerSettings::default()).unwrap();
+        engine.poll_profiler(0, Some(50.0)).unwrap();
+        engine.cancel_profiler().unwrap();
+        assert!(engine.sample_tree().is_empty());
+        assert!(engine.profiler_info().is_none());
     }
 }

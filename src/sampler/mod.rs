@@ -4,4 +4,9 @@
 //! The trie, the exports and the runner are platform-free; only
 //! `source::InProcessSource` needs Linux signals.
 
+pub mod runner;
+pub mod settings;
+pub mod source;
+pub mod threads;
 pub mod trie;
+pub mod windows;

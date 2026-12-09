@@ -9,8 +9,10 @@ use crate::command::{USAGE, canonical_subcommand};
 use crate::engine::SparkEngine;
 use crate::monitor::cpu::CPU_WINDOWS;
 use crate::monitor::tick::ReportPredicate;
+use crate::sampler::settings::{MIN_TIMEOUT_MS, RECOMMENDED_TIMEOUT_MS, SamplerSettings};
 use crate::{
-    CommandReply, CommandRequest, Error, ReplyLine, StatWindow, Tone, format, format::units,
+    CommandReply, CommandRequest, Error, ReplyLine, SamplerMode, StatWindow, ThreadGrouper,
+    ThreadSelector, Tone, format, format::units,
 };
 
 /// Routes one parsed `/spark` request against the engine's subsystems.
@@ -45,7 +47,7 @@ pub fn dispatch(engine: &mut SparkEngine, request: &CommandRequest) -> CommandRe
         Some("activity") => {
             reply.push(ReplyLine::text("Activity log is empty."));
         }
-        Some("profiler") => push_error(&mut reply, Error::Unsupported("stack sampling")),
+        Some("profiler") => push_profiler(engine, request, &mut reply),
         Some(_) | None => {
             reply.push(ReplyLine::toned(
                 format!("Unknown subcommand '{sub}'."),
@@ -152,6 +154,265 @@ fn push_tickmonitor(engine: &mut SparkEngine, request: &CommandRequest, reply: &
     engine.enable_tick_monitor(predicate);
 }
 
+fn push_profiler(engine: &mut SparkEngine, request: &CommandRequest, reply: &mut CommandReply) {
+    let argument = request.positionals.first().map(String::as_str);
+    let action = if request.has_flag("info") {
+        Some("info")
+    } else if request.has_flag("cancel") {
+        Some("cancel")
+    } else if request.has_flag("stop") || request.has_flag("upload") {
+        Some("stop")
+    } else if request.has_flag("start") {
+        Some("start")
+    } else {
+        argument
+    };
+
+    match action {
+        Some("info") => push_profiler_info(engine, reply),
+        Some("start") => push_profiler_start(engine, request, reply),
+        Some("stop") | Some("upload") => push_profiler_stop(engine, reply),
+        Some("cancel") => push_profiler_cancel(engine, reply),
+        Some("open") => push_error(reply, Error::Unsupported("live profiler viewer")),
+        Some("trust-viewer") => push_error(reply, Error::Unsupported("viewer trust")),
+        None if request.flags.is_empty() => push_profiler_info(engine, reply),
+        None => push_profiler_start(engine, request, reply),
+        Some(other) => push_error(
+            reply,
+            Error::InvalidArgument(format!("unknown profiler subcommand '{other}'")),
+        ),
+    }
+}
+
+fn push_profiler_start(
+    engine: &mut SparkEngine,
+    request: &CommandRequest,
+    reply: &mut CommandReply,
+) {
+    if let Some(info) = engine.profiler_info()
+        && !info.background
+    {
+        push_profiler_info(engine, reply);
+        return;
+    }
+
+    let allocation = request.has_flag("alloc");
+    let lock = request.has_flag("lock");
+    if allocation && lock {
+        reply.push(ReplyLine::toned(
+            "The --alloc and --lock flags cannot be used together. Please choose one profiling mode.",
+            Tone::Bad,
+        ));
+        return;
+    }
+    let mode = if allocation {
+        SamplerMode::Allocation
+    } else if lock {
+        SamplerMode::Lock
+    } else {
+        SamplerMode::Execution
+    };
+
+    let mut settings = match SamplerSettings::for_mode(mode) {
+        Ok(settings) => settings,
+        Err(error) => {
+            push_error(reply, error);
+            return;
+        }
+    };
+
+    match crate::command::parse::double_flag(request, "timeout") {
+        Ok(Some(seconds)) if seconds <= MIN_TIMEOUT_MS as f64 / 1000.0 => {
+            reply.push(ReplyLine::toned(
+                "The specified timeout is not long enough for accurate results to be formed. Please choose a value greater than 10.",
+                Tone::Bad,
+            ));
+            return;
+        }
+        Ok(Some(seconds)) => {
+            if seconds < RECOMMENDED_TIMEOUT_MS as f64 / 1000.0 {
+                reply.push(ReplyLine::toned(
+                    "The accuracy of the output will significantly improve when the profiler is able to run for longer periods. Consider setting a timeout value over 30 seconds.",
+                    Tone::Default,
+                ));
+            }
+            settings.auto_end_ms = Some((seconds * 1000.0).round() as u64);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            push_error(reply, error);
+            return;
+        }
+    }
+
+    match crate::command::parse::double_flag(request, "interval") {
+        Ok(Some(interval)) if interval > 0.0 => settings.interval_ms = interval,
+        Ok(Some(_)) | Ok(None) => {}
+        Err(error) => {
+            push_error(reply, error);
+            return;
+        }
+    }
+
+    if request.has_flag("only-ticks-over") {
+        match crate::command::parse::double_flag(request, "only-ticks-over") {
+            Ok(Some(threshold)) if threshold > 0.0 => {
+                settings.ticks_over_ms = Some(threshold);
+            }
+            Ok(_) => {
+                push_error(
+                    reply,
+                    Error::InvalidArgument("only-ticks-over must be greater than zero".to_owned()),
+                );
+                return;
+            }
+            Err(error) => {
+                push_error(reply, error);
+                return;
+            }
+        }
+    }
+
+    let threads = request.flag_all("thread");
+    if !threads.is_empty() {
+        settings.selector = if threads.iter().any(|thread| thread == "*") {
+            ThreadSelector::All
+        } else if request.has_flag("regex") {
+            ThreadSelector::Regex(threads.to_vec())
+        } else {
+            ThreadSelector::Specific(threads.to_vec())
+        };
+    }
+    settings.grouper = if request.has_flag("combine-all") {
+        ThreadGrouper::AsOne
+    } else if request.has_flag("not-combined") {
+        ThreadGrouper::ByName
+    } else {
+        ThreadGrouper::ByPool
+    };
+    settings.ignore_sleeping = request.has_flag("ignore-sleeping");
+    settings.comment = request.flag("comment").map(str::to_owned);
+
+    if let Err(error) = settings.validate() {
+        push_error(reply, error);
+        return;
+    }
+
+    match engine.start_profiler(settings) {
+        Ok(()) => {}
+        Err(Error::SamplerBusy) => {
+            push_profiler_info(engine, reply);
+            return;
+        }
+        Err(error) => {
+            push_error(reply, error);
+            return;
+        }
+    }
+
+    reply.broadcast = true;
+    reply.push(ReplyLine::text("Starting a new profiler, please wait..."));
+    reply.push(ReplyLine::toned(
+        "Profiler is now running! (in-process)",
+        Tone::Gold,
+    ));
+    match engine.profiler_info().and_then(|info| info.auto_end_at_ms) {
+        Some(_) => {
+            reply.push(ReplyLine::text(
+                "The profiler will stop automatically and keep its results for export.",
+            ));
+        }
+        None => {
+            reply.push(ReplyLine::text(
+                "It will run in the background until it is stopped by an admin.",
+            ));
+            reply.push(ReplyLine::text(
+                "To stop the profiler and export the results, run: /spark profiler stop",
+            ));
+        }
+    }
+}
+
+fn push_profiler_stop(engine: &mut SparkEngine, reply: &mut CommandReply) {
+    match engine.stop_profiler() {
+        Ok(result) => {
+            reply.broadcast = true;
+            reply.push(ReplyLine::toned("Profiler stopped.", Tone::Gold));
+            reply.push(ReplyLine::text(format!(
+                "Profiled {} samples across {} window(s).",
+                result.samples,
+                result.windows.len()
+            )));
+            reply.push(ReplyLine::text(
+                "Results are available for export as folded stacks or flame-graph JSON.",
+            ));
+        }
+        Err(Error::NoSampler) => {
+            reply.push(ReplyLine::text("There isn't an active profiler running."));
+        }
+        Err(error) => push_error(reply, error),
+    }
+}
+
+fn push_profiler_cancel(engine: &mut SparkEngine, reply: &mut CommandReply) {
+    match engine.cancel_profiler() {
+        Ok(()) => {
+            reply.broadcast = true;
+            reply.push(ReplyLine::toned("Profiler has been cancelled.", Tone::Gold));
+        }
+        Err(Error::NoSampler) => {
+            reply.push(ReplyLine::text("There isn't an active profiler running."));
+        }
+        Err(error) => push_error(reply, error),
+    }
+}
+
+fn push_profiler_info(engine: &SparkEngine, reply: &mut CommandReply) {
+    let Some(info) = engine.profiler_info() else {
+        reply.push(ReplyLine::text("The profiler isn't running!"));
+        reply.push(ReplyLine::text("To start a new one, run:"));
+        reply.push(ReplyLine::text("/spark profiler start"));
+        return;
+    };
+
+    reply.push(ReplyLine::toned("Profiler is already running!", Tone::Gold));
+    let elapsed = seconds(info.elapsed_ms);
+    if info.background {
+        reply.push(ReplyLine::text(format!(
+            "It was started automatically and has been running in the background for {elapsed} seconds."
+        )));
+    } else {
+        reply.push(ReplyLine::text(format!(
+            "So far, it has profiled for {elapsed} seconds."
+        )));
+    }
+    reply.push(ReplyLine::text(format!(
+        "Collected {} samples across {} thread group(s).",
+        info.samples, info.thread_groups
+    )));
+
+    match info.auto_end_at_ms {
+        Some(end) => {
+            let remaining = seconds((end - info.started_ms - info.elapsed_ms).max(0.0));
+            reply.push(ReplyLine::text(format!(
+                "It is due to complete automatically in {remaining} seconds."
+            )));
+        }
+        None => {
+            reply.push(ReplyLine::text(
+                "To stop the profiler and export the results, run: /spark profiler stop",
+            ));
+        }
+    }
+    reply.push(ReplyLine::text(
+        "To cancel the profiler without exporting the results, run: /spark profiler cancel",
+    ));
+}
+
+fn seconds(millis: f64) -> u64 {
+    (millis / 1000.0).max(0.0) as u64
+}
+
 fn push_ping(request: &CommandRequest, reply: &mut CommandReply) {
     let players = request.flag_all("player");
     if players.is_empty() {
@@ -245,6 +506,9 @@ fn push_health_report(engine: &SparkEngine, request: &CommandRequest, reply: &mu
 fn push_help(reply: &mut CommandReply) {
     reply.push(ReplyLine::text(USAGE));
     reply.push(ReplyLine::text(
+        "  profiler       Start, stop, inspect or cancel stack sampling",
+    ));
+    reply.push(ReplyLine::text(
         "  tps            View TPS, tick durations and CPU usage",
     ));
     reply.push(ReplyLine::text(
@@ -280,6 +544,8 @@ mod tests {
     use crate::monitor::memory;
     use crate::monitor::net::NetworkCounters;
     use crate::monitor::tick::Report;
+    use crate::sampler::source::ReplaySource;
+    use crate::sampler::trie::Frame;
     use crate::{CommandRequest, TickEvent};
 
     fn request(args: &[&str]) -> CommandRequest {
@@ -297,6 +563,14 @@ mod tests {
                 duration: Some(50.0),
             });
         }
+        engine
+    }
+
+    fn engine_with_source() -> SparkEngine {
+        let mut engine = engine();
+        engine.install_stack_source(Box::new(ReplaySource::from_stacks(vec![vec![Frame::new(
+            "app", "run",
+        )]])));
         engine
     }
 
@@ -443,19 +717,112 @@ VmRSS:\t   512000 kB
     }
 
     #[test]
-    fn profiler_reports_unsupported() {
+    fn profiler_start_requires_source() {
         let mut engine = engine();
-        for args in [
-            vec!["profiler"],
-            vec!["profiler", "start"],
-            vec!["sampler", "info"],
-        ] {
-            let output = text(engine.dispatch(&request(&args)));
-            assert!(
-                output.contains("not supported on this platform: stack sampling"),
-                "{args:?}: {output}"
-            );
-        }
+        let output = text(engine.dispatch(&request(&["profiler", "start"])));
+        assert!(
+            output.contains("not supported on this platform: stack sampling source"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn profiler_info_when_idle() {
+        let mut engine = engine();
+        let output = text(engine.dispatch(&request(&["profiler"])));
+        assert!(output.contains("The profiler isn't running!"));
+        assert!(output.contains("/spark profiler start"));
+    }
+
+    #[test]
+    fn profiler_start_stop_cycle() {
+        let mut engine = engine_with_source();
+        let output = text(engine.dispatch(&request(&["profiler", "start"])));
+        assert!(output.contains("Profiler is now running!"), "{output}");
+        assert!(engine.profiler_info().is_some());
+
+        let output = text(engine.dispatch(&request(&["profiler", "info"])));
+        assert!(output.contains("Profiler is already running!"), "{output}");
+
+        engine.poll_profiler(0, Some(50.0)).unwrap();
+        let output = text(engine.dispatch(&request(&["profiler", "stop"])));
+        assert!(output.contains("Profiler stopped."), "{output}");
+        assert!(output.contains("Profiled 1 samples"), "{output}");
+        assert_eq!(engine.sample_tree().len(), 1);
+        assert!(engine.profiler_info().is_none());
+    }
+
+    #[test]
+    fn profiler_busy_shows_info() {
+        let mut engine = engine_with_source();
+        engine.dispatch(&request(&["profiler", "start"]));
+        let output = text(engine.dispatch(&request(&["profiler", "start"])));
+        assert!(output.contains("Profiler is already running!"), "{output}");
+    }
+
+    #[test]
+    fn profiler_cancel_stops_without_export() {
+        let mut engine = engine_with_source();
+        engine.dispatch(&request(&["profiler", "start"]));
+        engine.poll_profiler(0, Some(50.0)).unwrap();
+        let output = text(engine.dispatch(&request(&["profiler", "cancel"])));
+        assert!(output.contains("Profiler has been cancelled."), "{output}");
+        assert!(engine.profiler_info().is_none());
+        assert!(engine.sample_tree().is_empty());
+
+        let output = text(engine.dispatch(&request(&["profiler", "cancel"])));
+        assert!(output.contains("There isn't an active profiler running."));
+    }
+
+    #[test]
+    fn profiler_jvm_modes_are_unsupported() {
+        let mut engine = engine_with_source();
+        let output = text(engine.dispatch(&request(&["profiler", "start", "--alloc"])));
+        assert!(
+            output.contains("not supported on this platform: allocation profiling"),
+            "{output}"
+        );
+        let output = text(engine.dispatch(&request(&["profiler", "start", "--lock"])));
+        assert!(
+            output.contains("not supported on this platform: lock profiling"),
+            "{output}"
+        );
+        let output = text(engine.dispatch(&request(&["profiler", "start", "--alloc", "--lock"])));
+        assert!(output.contains("cannot be used together"), "{output}");
+        assert!(engine.profiler_info().is_none());
+    }
+
+    #[test]
+    fn profiler_timeout_must_be_long_enough() {
+        let mut engine = engine_with_source();
+        let output = text(engine.dispatch(&request(&["profiler", "start", "--timeout", "5"])));
+        assert!(output.contains("not long enough"), "{output}");
+        assert!(engine.profiler_info().is_none());
+    }
+
+    #[test]
+    fn profiler_rejects_invalid_interval() {
+        let mut engine = engine_with_source();
+        let output = text(engine.dispatch(&request(&["profiler", "start", "--interval", "abc"])));
+        assert!(
+            output.contains("invalid number for '--interval'"),
+            "{output}"
+        );
+        assert!(engine.profiler_info().is_none());
+    }
+
+    #[test]
+    fn profiler_unknown_action_errors() {
+        let mut engine = engine_with_source();
+        let output = text(engine.dispatch(&request(&["profiler", "bogus"])));
+        assert!(output.contains("unknown profiler subcommand 'bogus'"));
+    }
+
+    #[test]
+    fn profiler_open_is_unsupported() {
+        let mut engine = engine_with_source();
+        let output = text(engine.dispatch(&request(&["profiler", "open"])));
+        assert!(output.contains("live profiler viewer"), "{output}");
     }
 
     #[test]

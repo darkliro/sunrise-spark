@@ -379,156 +379,156 @@ notes = "Transport-agnostic: text + tone per segment; the host renders colour an
 id = "sampler.settings"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerSettings.java:19-63"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-A"
 files = ["src/sampler/settings.rs"]
 semantics = ["interval", "selector", "grouper", "auto-end", "background", "ignore-sleeping", "ticks-over"]
-tests = []
+tests = ["default_intervals_per_mode", "builder_settings_apply", "validate_rejects_bad_interval", "timeout_and_ticks_over_keep_values"]
 notes = "One struct + builder; units documented per mode (us vs bytes)."
 
 [[feature]]
 id = "sampler.modes"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerMode.java:29-83"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-A"
 files = ["src/sampler/settings.rs"]
 semantics = ["execution", "allocation-unsupported", "lock-unsupported", "default-intervals"]
-tests = []
+tests = ["allocation_and_lock_are_unsupported", "default_intervals_per_mode"]
 notes = "Execution only. Allocation/lock must error with Error::Unsupported, never fall back to execution."
 
 [[feature]]
 id = "sampler.thread_selector"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/ThreadDumper.java:66-241"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-A"
 files = ["src/sampler/threads.rs"]
 semantics = ["all", "specific-names", "regex-case-insensitive", "thread-id-lookup"]
-tests = []
+tests = ["selector_all_includes_everything", "specific_is_case_insensitive", "regex_is_case_insensitive", "regex_invalid_is_error", "empty_specific_matches_nothing"]
 notes = "Rust threads have names, not stable ids; id is (tid) from /proc or std::thread::ThreadId debug string."
 
 [[feature]]
 id = "sampler.thread_grouper"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/ThreadGrouper.java:82-183"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-A"
 files = ["src/sampler/threads.rs"]
 semantics = ["by-name", "by-pool", "as-one", "pool-suffix-strip"]
-tests = []
+tests = ["by_name_grouping", "by_pool_grouping_strips_suffix", "as_one_grouping_counts_threads", "labels_count_threads"]
 notes = "spark pattern ^(.*?)[-# ]+(?:\\d+|\\(#?\\d+\\))$; apply the same to Rust pool threads like sunrise-worker-3."
 
 [[feature]]
 id = "sampler.stack_source"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/java/JavaSampler.java:62-130"
-status = "todo"
+status = "done"
 weight = 3
 wave = 2
 owner = "W2-B"
 files = ["src/sampler/source.rs"]
 semantics = ["stack-source-trait", "thread-enumeration", "sample-rate", "replay-fixture-source", "perf-script-ingest"]
-tests = []
+tests = ["replay_source_yields_samples_in_order", "replay_source_reports_threads", "perf_script_parses_threads_and_stacks", "perf_script_frame_module_and_location", "in_process_reads_fixture_comm", "in_process_sampling_is_unsupported"]
 notes = "In-process SIGPROF source lands behind this trait; the replay source is what unit tests use. perf script ingestion is the async-profiler analogue."
 
 [[feature]]
 id = "sampler.engine_selection"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/{SamplerType,SamplerBuilder}.java:111-186"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-B"
 files = ["src/sampler/source.rs"]
 semantics = ["in-process-preferred", "external-perf-optional", "explicit-force", "unsupported-error"]
-tests = []
+tests = ["source_selection_prefers_in_process", "source_selection_falls_back_to_external", "source_selection_rejects_missing", "forced_source_requires_availability"]
 notes = "No async-profiler download fallback; selection is explicit and logged."
 
 [[feature]]
 id = "sampler.lifecycle"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/AbstractSampler.java:55-183"
-status = "todo"
+status = "done"
 weight = 3
 wave = 2
 owner = "W2-C"
 files = ["src/sampler/runner.rs"]
 semantics = ["start", "stop", "cancel", "auto-end", "future-result", "window-rotate"]
-tests = []
+tests = ["start_and_stop_returns_tree", "second_start_is_busy", "cancel_discards_tree", "auto_end_stops_on_poll", "window_rotation_measures_previous", "background_history_is_bounded"]
 notes = "Cancellation is explicit and produces no export."
 
 [[feature]]
 id = "sampler.only_ticks_over"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerBuilder.java:120-140"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-C"
 files = ["src/sampler/runner.rs"]
 semantics = ["tick-threshold", "drop-samples-outside-long-ticks", "requires-duration"]
-tests = []
+tests = ["only_ticks_over_drops_short_ticks", "only_ticks_over_requires_duration"]
 notes = "spark's TickedJavaDataAggregator; equivalent gating happens at insert time."
 
 [[feature]]
 id = "sampler.background"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/BackgroundSamplerManager.java:29-126"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-C"
 files = ["src/sampler/runner.rs"]
 semantics = ["background-sampler", "replace-on-new-start", "failure-marker", "rolling-history"]
-tests = []
+tests = ["background_start_replaces_background", "background_history_is_bounded"]
 notes = "Config persistence is engine.config (W4-C); runner exposes the hooks."
 
 [[feature]]
 id = "sampler.container"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/SamplerContainer.java:19-70"
-status = "todo"
+status = "done"
 weight = 1
 wave = 2
 owner = "W2-C"
 files = ["src/sampler/runner.rs"]
 semantics = ["single-active", "compare-and-set", "stop-active"]
-tests = []
+tests = ["start_requires_source", "second_start_is_busy", "cancel_discards_tree"]
 notes = "Mirrors spark's CAS semantics so concurrent command handlers cannot double-start."
 
 [[feature]]
 id = "sampler.export_folded"
 category = "sampler"
 upstream = "extension (spark has no folded output; sunrise-perf export --folded does)"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-D"
 files = ["src/sampler/export/folded.rs"]
 semantics = ["one-line-per-stack", "thread-prefix", "count-suffix", "inferno-compatible"]
-tests = []
+tests = ["one_line_per_leaf", "thread_prefix_included", "thread_prefix_can_be_disabled", "window_filter_selects_time", "sample_weight_converts_time_to_counts", "invalid_weight_errors", "semicolons_are_escaped"]
 notes = "Explicit extension: needed for CI and inferno; not upstream parity."
 
 [[feature]]
 id = "sampler.export_json"
 category = "sampler"
 upstream = "extension (spark viewer consumes protobuf; no JSON export upstream)"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-D"
 files = ["src/sampler/export/json.rs"]
 semantics = ["flamegraph-json-tree", "per-window-times", "metadata", "stable-schema"]
-tests = []
+tests = ["schema_is_stable", "tree_values_and_children", "window_times_are_included", "metadata_lists_weight_and_total", "invalid_weight_errors", "empty_tree_has_empty_roots"]
 notes = "d3-flame-graph shaped: {name, value, children}. Schema versioned."
 
 [[feature]]
@@ -587,27 +587,27 @@ notes = "Off by default: a profiling payload leaves the machine only on explicit
 id = "sampler.window_statistics"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/window/WindowStatisticsCollector.java:19-317"
-status = "todo"
+status = "done"
 weight = 2
 wave = 2
 owner = "W2-F"
 files = ["src/sampler/windows.rs"]
 semantics = ["per-60s-window", "tps", "mspt", "cpu", "players", "window-start-times"]
-tests = []
+tests = ["measure_records_and_resets_ticks", "missing_start_time_is_guessed", "measure_is_once_per_window", "ensure_adds_zero_windows", "prune_removes_windows_and_start_times", "total_ticks_counts_every_tick"]
 notes = "Lets the viewer correlate a 60 s spike with the right window."
 
 [[feature]]
 id = "sampler.gc_baseline"
 category = "sampler"
 upstream = "spark-common/src/main/java/me/lucko/spark/common/sampler/AbstractSampler.java:119-127"
-status = "todo"
+status = "done"
 weight = 1
 wave = 2
 owner = "W2-F"
 files = ["src/sampler/windows.rs"]
 semantics = ["baseline-delta", "allocator-counters-when-available"]
-tests = []
-notes = "JVM GC counters do not exist. The delta shape is planned for the sampler windows file; nothing is wired yet, so this is still todo rather than a documented substitute."
+tests = ["gc_baseline_delta"]
+notes = "JVM GC counters do not exist. GcBaseline keeps the delta shape for host allocator counters; without a snapshot the delta is zero."
 
 # ============================================================================
 # 3. Wave 3 - Ping, GC, health report, world census, metrics, activity, heap
