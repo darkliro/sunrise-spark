@@ -226,6 +226,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "sunrise-plugin-sdk"
+version = "3.3.0"
+
+[[package]]
 name = "sunrise-spark"
 version = "0.0.0"
 dependencies = [
@@ -236,6 +240,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sunrise-plugin-sdk",
  "thiserror",
 ]
 

@@ -22,10 +22,12 @@ pub mod error;
 pub mod format;
 pub mod monitor;
 pub mod sampler;
+pub mod sdk_plugin;
 pub mod stats;
 pub mod tick;
 
 pub use error::{Error, Result};
+pub use sdk_plugin::SparkPlugin;
 
 /// Ticks per second a healthy server runs at (spark's `TPS` constant).
 pub const TARGET_TPS: u32 = 20;
