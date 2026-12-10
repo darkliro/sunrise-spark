@@ -10,7 +10,7 @@ use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::folia::FoliaTaskId;
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
-use sunrise_plugin_sdk::plugin::{CommandResult, PluginMeta};
+use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::server::ServerContext;
 
 use crate::command::parse;
@@ -83,7 +83,8 @@ impl Default for SparkPlugin {
 impl SparkPlugin {
     pub fn new() -> Self {
         Self {
-            meta: PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")),
+            meta: PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
+                .with_api_version(ApiVersion::new(3, 5)),
             service: Arc::new(SparkService::new()),
             sampler_task: None,
         }
