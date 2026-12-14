@@ -1,4 +1,4 @@
-//! End-to-end lifecycle test for `sunrise-spark` as an SDK v3.3.0 plugin.
+//! End-to-end lifecycle test for `sunrise-spark` as an SDK v4.1.0 plugin.
 
 use std::sync::Arc;
 

@@ -1,4 +1,4 @@
-//! `sunrise-plugin-sdk` v3.3.0 plugin surface for the Spark engine.
+//! `sunrise-plugin-sdk` v4.1.0 plugin surface for the Spark engine.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -84,7 +84,7 @@ impl SparkPlugin {
     pub fn new() -> Self {
         Self {
             meta: PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
-                .with_api_version(ApiVersion::new(3, 5)),
+                .with_api_version(ApiVersion::new(4, 1)),
             service: Arc::new(SparkService::new()),
             sampler_task: None,
         }
