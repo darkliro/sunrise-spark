@@ -1,0 +1,37 @@
+name = "Sunrise Spark"
+summary = "Performance diagnostics for Sunrise with TPS/MSPT metrics, slow-tick alerts and system health reports."
+description = """
+Performance diagnostics for Sunrise servers: TPS/MSPT statistics, tick-monitor alerts, health reports and command-driven inspection.
+
+## Features
+
+- Rolling TPS windows (5 s / 10 s / 1 min / 5 min / 15 min) and tick-duration percentiles
+- Slow-tick monitor with configurable threshold, cooldown-throttled alerts and operator-only delivery
+- System health monitors for memory, CPU, disk and network polled every 10 seconds
+- Profiler and world census report an explicit unsupported error until host hooks exist
+- Activity log surface present in commands
+- `SparkService` registered in the host `ServiceRegistry`
+
+## Commands
+
+- `/spark tps` (alias `/tps`) — TPS windows and MSPT summaries
+- `/spark tickmonitor [--threshold-tick <ms>]` — toggle or configure slow-tick monitor
+- `/spark health [show]` — server health report
+- `/spark profiler <start|stop|info|cancel>` — sampling profiler control
+- `/spark ping`, `/spark gc`, `/spark activity`
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.x (API 0.2)
+- Permissions: `spark` for diagnostics, `spark.profiler` for monitor/profiler controls
+"""
+authors = ["darkliro"]
+license = "MIT"
+homepage = "https://github.com/darkliro/sunrise-spark"
+issues = "https://github.com/darkliro/sunrise-spark/issues"
+icon = "icon.png"
+categories = ["optimization", "management"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "Sunrise Spark overview"
