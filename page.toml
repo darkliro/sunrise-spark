@@ -26,7 +26,7 @@ Performance diagnostics for Sunrise servers: TPS/MSPT statistics, tick-monitor a
 - Permissions: `spark` for diagnostics, `spark.profiler` for monitor/profiler controls
 """
 authors = ["darkliro"]
-license = "MIT"
+license = "PolyForm-Shield-1.0.0"
 homepage = "https://github.com/darkliro/sunrise-spark"
 issues = "https://github.com/darkliro/sunrise-spark/issues"
 icon = "icon.png"
