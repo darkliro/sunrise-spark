@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `sunrise-spark`: spark-parity performance diagnostics for Rust Minecraft servers.
 //!
 //! Ported in spirit from [lucko/spark](https://github.com/lucko/spark) (GPLv3).
@@ -13,8 +15,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sunrise_plugin_sdk::folia::FoliaTaskId;
+use sunrise_plugin_sdk::plugin::{ApiVersion, PluginMeta};
 
 pub mod command;
 pub mod engine;
@@ -27,7 +32,35 @@ pub mod stats;
 pub mod tick;
 
 pub use error::{Error, Result};
-pub use sdk_plugin::SparkPlugin;
+
+/// First-party Spark descriptor; owns the engine and its periodic tick sampler.
+pub struct SparkPlugin {
+    meta: PluginMeta,
+    service: Arc<sdk_plugin::SparkService>,
+    sampler_task: Option<FoliaTaskId>,
+}
+
+impl Default for SparkPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SparkPlugin {
+    pub fn new() -> Self {
+        Self {
+            meta: PluginMeta::new(sdk_plugin::PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
+                .with_api_version(ApiVersion::new(8, 0)),
+            service: Arc::new(sdk_plugin::SparkService::new()),
+            sampler_task: None,
+        }
+    }
+
+    /// Shared engine facade; also reachable through the service registry once enabled.
+    pub fn service(&self) -> Arc<sdk_plugin::SparkService> {
+        Arc::clone(&self.service)
+    }
+}
 
 /// Ticks per second a healthy server runs at (spark's `TPS` constant).
 pub const TARGET_TPS: u32 = 20;

@@ -26,21 +26,10 @@ impl DiskUsage {
 /// Reads usage for one path with `statvfs`.
 #[cfg(unix)]
 pub fn statvfs(path: &Path) -> io::Result<DiskUsage> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a nul byte"))?;
-    // SAFETY: `stat` is zeroed and only written by a successful statvfs call.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is a valid nul-terminated string and `stat` is writable.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let fragment = stat.f_frsize as u64;
-    let total = stat.f_blocks as u64 * fragment;
-    let available = stat.f_bavail as u64 * fragment;
+    let stat = nix::sys::statvfs::statvfs(path).map_err(io::Error::from)?;
+    let fragment = stat.fragment_size() as u64;
+    let total = stat.blocks() as u64 * fragment;
+    let available = stat.blocks_available() as u64 * fragment;
     Ok(DiskUsage {
         used: total.saturating_sub(available),
         total,

@@ -92,9 +92,9 @@ fn clock_ticks_per_second() -> f64 {
     *TICKS.get_or_init(|| {
         #[cfg(unix)]
         {
-            // SAFETY: sysconf has no preconditions for _SC_CLK_TCK.
-            let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-            if ticks > 0 {
+            if let Ok(Some(ticks)) = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
+                && ticks > 0
+            {
                 return ticks as f64;
             }
         }

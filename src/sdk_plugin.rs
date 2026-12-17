@@ -8,11 +8,11 @@ use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::folia::FoliaTaskId;
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
-use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
+use sunrise_plugin_sdk::plugin::{CommandResult, PluginMeta};
 use sunrise_plugin_sdk::server::ServerContext;
 
+pub use crate::SparkPlugin;
 use crate::command::parse;
 use crate::engine::SparkEngine;
 use crate::monitor::tick::Report;
@@ -64,35 +64,6 @@ impl SparkService {
     /// Ticks observed by the engine since it was created.
     pub fn ticks_seen(&self) -> u64 {
         self.lock().stats().ticks_seen()
-    }
-}
-
-/// First-party Spark descriptor; owns the engine and its periodic tick sampler.
-pub struct SparkPlugin {
-    meta: PluginMeta,
-    service: Arc<SparkService>,
-    sampler_task: Option<FoliaTaskId>,
-}
-
-impl Default for SparkPlugin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkPlugin {
-    pub fn new() -> Self {
-        Self {
-            meta: PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
-                .with_api_version(ApiVersion::new(8, 0)),
-            service: Arc::new(SparkService::new()),
-            sampler_task: None,
-        }
-    }
-
-    /// Shared engine facade; also reachable through the service registry once enabled.
-    pub fn service(&self) -> Arc<SparkService> {
-        Arc::clone(&self.service)
     }
 }
 
