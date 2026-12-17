@@ -67,6 +67,34 @@ fn spark_plugin_boots_serves_commands_and_tears_down() -> SdkResult<()> {
     host.advance_folia(3);
     assert_eq!(service.ticks_seen(), 403);
 
+    let (_, health) = dispatch(&mut host, &actor, "/spark health show");
+    assert!(
+        health
+            .iter()
+            .any(|line| line.starts_with("Memory: ") && !line.contains("unavailable")),
+        "{health:?}"
+    );
+    assert!(
+        health
+            .iter()
+            .any(|line| line.starts_with("Disk: ") && !line.contains("unavailable")),
+        "{health:?}"
+    );
+
+    let (result, messages) = dispatch(&mut host, &actor, "/spark tickmonitor");
+    assert!(
+        matches!(result, Ok(CommandResult::Ok(Some(_)))),
+        "{result:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("Tick monitor started.")),
+        "{messages:?}"
+    );
+    let (_, messages) = dispatch(&mut host, &actor, "/spark tickmonitor");
+    assert_eq!(messages, vec!["Tick monitor disabled.".to_owned()]);
+
     manager.disable_all(&mut host)?;
     assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Disabled));
     assert_eq!(host.commands().command_count(), 0);

@@ -256,7 +256,7 @@ source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.1.2#8b8ff298
 
 [[package]]
 name = "sunrise-spark"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "nix",

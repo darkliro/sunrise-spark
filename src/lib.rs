@@ -38,6 +38,7 @@ pub struct SparkPlugin {
     meta: PluginMeta,
     service: Arc<sdk_plugin::SparkService>,
     sampler_task: Option<FoliaTaskId>,
+    monitor_task: Option<FoliaTaskId>,
 }
 
 impl Default for SparkPlugin {
@@ -53,6 +54,7 @@ impl SparkPlugin {
                 .with_api_version(ApiVersion::new(8, 0)),
             service: Arc::new(sdk_plugin::SparkService::new()),
             sampler_task: None,
+            monitor_task: None,
         }
     }
 

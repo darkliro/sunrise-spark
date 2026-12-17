@@ -26,6 +26,9 @@ use crate::{CommandReply, CommandRequest, Millis, Nanos, StatWindow, TARGET_TPS,
 /// Baseline length spark uses before a tick monitor starts reporting.
 pub const DEFAULT_TICK_MONITOR_BASELINE_TICKS: u32 = 120;
 
+/// Minimum time between slow-tick alerts so sustained lag cannot flood chat.
+pub const TICK_ALERT_COOLDOWN_NANOS: Nanos = 1_000_000_000;
+
 /// Runtime configuration the host may override before enabling the engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineConfig {
@@ -51,6 +54,9 @@ pub struct SparkEngine {
     stats: TickStatistics,
     tick_monitor: Option<TickMonitor>,
     tick_monitor_predicate: Option<ReportPredicate>,
+    tick_monitor_started_announced: bool,
+    last_alert_at: Option<Nanos>,
+    last_tick_started: Nanos,
     sample_tree: SampleTree,
     cpu: CpuMonitor,
     memory: MemoryMonitor,
@@ -78,6 +84,9 @@ impl SparkEngine {
             stats: TickStatistics::new(config.target_tps),
             tick_monitor: None,
             tick_monitor_predicate: None,
+            tick_monitor_started_announced: false,
+            last_alert_at: None,
+            last_tick_started: 0,
             sample_tree: SampleTree::new(),
             cpu: CpuMonitor::new(),
             memory: MemoryMonitor::new(),
@@ -97,17 +106,48 @@ impl SparkEngine {
     /// Records a completed tick and returns any reports it triggered.
     pub fn on_tick(&mut self, event: TickEvent) -> Vec<Report> {
         self.stats.on_tick(event);
-        match &mut self.tick_monitor {
+        self.last_tick_started = event.started;
+        let reports: Vec<Report> = match &mut self.tick_monitor {
             Some(monitor) => monitor.on_tick(event.started).into_iter().collect(),
             None => Vec::new(),
+        };
+        let mut accepted = Vec::with_capacity(reports.len());
+        for report in reports {
+            match report {
+                Report::Started { .. } => {
+                    if !self.tick_monitor_started_announced {
+                        self.tick_monitor_started_announced = true;
+                        accepted.push(report);
+                    }
+                }
+                Report::Tick { .. } | Report::Pause { .. } => {
+                    if self.allow_alert(event.started) {
+                        accepted.push(report);
+                    }
+                }
+                Report::Baseline { .. } => accepted.push(report),
+            }
         }
+        accepted
     }
 
     /// Records a named pause (spark's GC substitute) during the current tick.
     pub fn on_pause(&mut self, cause: &str, duration_ms: f64) -> Option<Report> {
-        self.tick_monitor
+        let report = self
+            .tick_monitor
             .as_mut()
-            .and_then(|monitor| monitor.on_pause(cause, duration_ms))
+            .and_then(|monitor| monitor.on_pause(cause, duration_ms))?;
+        self.allow_alert(self.last_tick_started).then_some(report)
+    }
+
+    fn allow_alert(&mut self, at: Nanos) -> bool {
+        if let Some(last) = self.last_alert_at
+            && at.saturating_sub(last) < TICK_ALERT_COOLDOWN_NANOS
+        {
+            return false;
+        }
+        self.last_alert_at = Some(at);
+        true
     }
 
     /// Arms the tick monitor; reports flow from subsequent [`Self::on_tick`].
@@ -117,11 +157,21 @@ impl SparkEngine {
             self.config.tick_monitor_baseline_ticks,
         ));
         self.tick_monitor_predicate = Some(predicate);
+        self.tick_monitor_started_announced = false;
+        self.last_alert_at = None;
+        self.last_tick_started = 0;
+    }
+
+    /// Marks the enable reply as the start announcement so the first tick does not repeat it.
+    pub fn suppress_tick_monitor_started_report(&mut self) {
+        self.tick_monitor_started_announced = true;
     }
 
     /// Disarms the tick monitor, returning whether one was active.
     pub fn disable_tick_monitor(&mut self) -> bool {
         self.tick_monitor_predicate = None;
+        self.tick_monitor_started_announced = false;
+        self.last_alert_at = None;
         self.tick_monitor.take().is_some()
     }
 
@@ -300,6 +350,15 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_start_is_not_repeated_on_first_tick() {
+        let mut engine = SparkEngine::new();
+        engine.enable_tick_monitor(ReportPredicate::duration(10.0));
+        engine.suppress_tick_monitor_started_report();
+        assert!(engine.on_tick(tick(0, 0, Some(50.0))).is_empty());
+        assert!(engine.on_tick(tick(1, 50_000_000, Some(50.0))).is_empty());
+    }
+
+    #[test]
     fn disable_stops_reports() {
         let mut engine = SparkEngine::new();
         engine.enable_tick_monitor(ReportPredicate::duration(10.0));
@@ -361,6 +420,37 @@ mod tests {
             }
         }
         assert!(reported);
+    }
+
+    #[test]
+    fn slow_tick_alerts_are_cooldown_throttled() {
+        let mut engine = SparkEngine::with_config(EngineConfig {
+            tick_monitor_baseline_ticks: 2,
+            ..EngineConfig::default()
+        });
+        engine.enable_tick_monitor(ReportPredicate::duration(100.0));
+        let mut started = 0;
+        for index in 0..3 {
+            engine.on_tick(tick(index, started, Some(50.0)));
+            started += 50_000_000;
+        }
+
+        let mut alert_times = Vec::new();
+        for index in 3..43 {
+            started += 150_000_000;
+            if engine
+                .on_tick(tick(index, started, Some(150.0)))
+                .iter()
+                .any(|report| matches!(report, Report::Tick { .. }))
+            {
+                alert_times.push(started);
+            }
+        }
+        assert!(!alert_times.is_empty());
+        assert!(alert_times.len() <= 7, "{alert_times:?}");
+        for pair in alert_times.windows(2) {
+            assert!(pair[1] - pair[0] >= TICK_ALERT_COOLDOWN_NANOS);
+        }
     }
 
     #[test]

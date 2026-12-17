@@ -6,14 +6,21 @@
 use sunrise_spark::command::parse;
 use sunrise_spark::engine::{EngineConfig, SparkEngine};
 use sunrise_spark::monitor::tick::Report;
-use sunrise_spark::{CommandRequest, TickEvent};
+use sunrise_spark::{CommandRequest, CommandSender, TickEvent};
 
 const MS: u64 = 1_000_000;
 
 fn request(args: &[&str]) -> CommandRequest {
     let mut input = vec!["spark".to_owned()];
     input.extend(args.iter().map(|arg| (*arg).to_owned()));
-    parse::parse(&input).expect("command parses")
+    parse::parse_with_sender(
+        &input,
+        CommandSender {
+            name: "console".to_owned(),
+            trusted: true,
+        },
+    )
+    .expect("command parses")
 }
 
 fn render(reports: &[Report]) -> Vec<String> {
@@ -31,8 +38,14 @@ fn slow_tick_is_detected_and_reported() {
         ..EngineConfig::default()
     });
 
-    engine.dispatch(&request(&["tickmonitor", "--threshold-tick", "100"]));
+    let reply = engine.dispatch(&request(&["tickmonitor", "--threshold-tick", "100"]));
     assert!(engine.tick_monitor_active());
+    assert!(
+        reply
+            .into_lines()
+            .iter()
+            .any(|line| line.contains("Tick monitor started."))
+    );
 
     let mut started = 0;
     let mut output = Vec::new();
@@ -48,7 +61,6 @@ fn slow_tick_is_detected_and_reported() {
     }
 
     let text = output.join("\n");
-    assert!(text.contains("Tick monitor started."), "{text}");
     assert!(text.contains("Analysis is now complete."), "{text}");
     assert!(text.contains("> Average: 50ms"), "{text}");
     assert!(text.contains("Tick #"), "{text}");
@@ -90,4 +102,41 @@ fn tps_and_health_commands_answer_from_fed_ticks() {
             .any(|line| line.starts_with("Memory: unavailable")),
         "{health:?}"
     );
+}
+
+#[test]
+fn poll_monitors_populates_health_report() {
+    let mut engine = SparkEngine::new();
+    engine.poll_monitors(0);
+    engine.poll_monitors(1_000_000_000);
+    let health = engine.dispatch(&request(&["health", "show"])).into_lines();
+    assert!(
+        health
+            .iter()
+            .any(|line| line.starts_with("Memory: ") && !line.contains("unavailable")),
+        "{health:?}"
+    );
+    assert!(
+        health
+            .iter()
+            .any(|line| line.starts_with("Disk: ") && !line.contains("unavailable")),
+        "{health:?}"
+    );
+}
+
+#[test]
+fn untrusted_player_cannot_toggle_tickmonitor() {
+    let input = vec!["spark".to_owned(), "tickmonitor".to_owned()];
+    let request = parse::parse_with_sender(
+        &input,
+        CommandSender {
+            name: "guest".to_owned(),
+            trusted: false,
+        },
+    )
+    .expect("command parses");
+    let mut engine = SparkEngine::new();
+    let output = engine.dispatch(&request).into_lines().join("\n");
+    assert!(output.contains("do not have permission"), "{output}");
+    assert!(!engine.tick_monitor_active());
 }

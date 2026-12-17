@@ -16,7 +16,7 @@ pub use crate::SparkPlugin;
 use crate::command::parse;
 use crate::engine::SparkEngine;
 use crate::monitor::tick::Report;
-use crate::{CommandReply, CommandRequest, CommandSender, TickEvent};
+use crate::{CommandReply, CommandRequest, CommandSender, Nanos, TickEvent};
 
 pub const PLUGIN_NAME: &str = "sunrise-spark";
 pub const ROOT_COMMAND: &str = "spark";
@@ -25,6 +25,7 @@ pub const COMMAND_PERMISSION: &str = "spark";
 pub const TRUSTED_PERMISSION: &str = "spark.profiler";
 
 const SAMPLER_PERIOD_TICKS: u64 = 1;
+const MONITOR_PERIOD_TICKS: u64 = 200;
 
 /// Thread-safe facade over [`SparkEngine`] shared through the service registry.
 pub struct SparkService {
@@ -61,6 +62,11 @@ impl SparkService {
         self.lock().on_tick(event)
     }
 
+    /// Polls the system monitors (CPU, memory, disk, network) at `at`.
+    pub fn poll_monitors(&self, at: Nanos) {
+        self.lock().poll_monitors(at);
+    }
+
     /// Ticks observed by the engine since it was created.
     pub fn ticks_seen(&self) -> u64 {
         self.lock().stats().ticks_seen()
@@ -76,20 +82,40 @@ impl Plugin for SparkPlugin {
         ctx.register_service(Arc::clone(&self.service))?;
         register_commands(ctx)?;
         let mut sampler = TickSampler::new(Arc::clone(&self.service));
+        let mut poller = MonitorPoller::new(Arc::clone(&self.service));
         let owner = ctx.folia_owner();
-        let id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
+        let sampler_id = ctx.server().global_scheduler_mut().run_at_fixed_rate(
             &owner,
             SAMPLER_PERIOD_TICKS,
             SAMPLER_PERIOD_TICKS,
             Box::new(move |server, _handle| sampler.sample(server)),
         )?;
-        self.sampler_task = Some(id);
+        let poll_id = match ctx.server().global_scheduler_mut().run_at_fixed_rate(
+            &owner,
+            1,
+            MONITOR_PERIOD_TICKS,
+            Box::new(move |_server, _handle| poller.poll()),
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = ctx
+                    .server()
+                    .global_scheduler_mut()
+                    .cancel(&owner, sampler_id);
+                return Err(error);
+            }
+        };
+        self.sampler_task = Some(sampler_id);
+        self.monitor_task = Some(poll_id);
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let owner = ctx.folia_owner();
+        if let Some(id) = self.monitor_task.take() {
+            ctx.server().global_scheduler_mut().cancel(&owner, id)?;
+        }
         if let Some(id) = self.sampler_task.take() {
-            let owner = ctx.folia_owner();
             ctx.server().global_scheduler_mut().cancel(&owner, id)?;
         }
         Ok(())
@@ -189,8 +215,98 @@ impl TickSampler {
         self.index = self.index.saturating_add(1);
         for report in self.service.record_tick(event) {
             for line in report.lines() {
-                server.broadcast(&Component::text(line.plain()));
+                send_to_permitted(server, &line.plain());
             }
         }
+    }
+}
+
+/// Polls the system monitors on a throttled fixed-rate task.
+struct MonitorPoller {
+    service: Arc<SparkService>,
+    epoch: Instant,
+}
+
+impl MonitorPoller {
+    fn new(service: Arc<SparkService>) -> Self {
+        Self {
+            service,
+            epoch: Instant::now(),
+        }
+    }
+
+    fn poll(&mut self) {
+        let at = self.epoch.elapsed().as_nanos() as Nanos;
+        self.service.poll_monitors(at);
+    }
+}
+
+fn send_to_permitted(server: &mut dyn ServerContext, text: &str) {
+    let online = server.online_players();
+    let recipients: Vec<_> = online
+        .into_iter()
+        .filter(|player| {
+            server
+                .permissions()
+                .has_permission(player.id, COMMAND_PERMISSION)
+        })
+        .map(|player| player.id)
+        .collect();
+    let component = Component::text(text);
+    for id in recipients {
+        server.with_player(id, &mut |player| {
+            player.send_component(&component);
+        });
+    }
+    server.logger().info(PLUGIN_NAME, text);
+}
+
+#[cfg(test)]
+mod tests {
+    use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
+    use sunrise_plugin_sdk::live_host::LiveServerHost;
+    use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
+    use sunrise_plugin_sdk::player::MockPlayer;
+    use sunrise_plugin_sdk::spatial::Location;
+
+    use super::*;
+
+    #[test]
+    fn tick_report_delivery_is_filtered_by_spark_permission() {
+        let allowed = PlayerId::new(1);
+        let denied = PlayerId::new(2);
+        let world = WorldId::new("overworld").unwrap();
+        let mut host = LiveServerHost::new();
+        host.server_mut().add_player(MockPlayer::new(
+            allowed,
+            "Allowed",
+            Location::at(world.clone(), 0.0, 64.0, 0.0),
+        ));
+        host.server_mut().add_player(MockPlayer::new(
+            denied,
+            "Denied",
+            Location::at(world, 0.0, 64.0, 0.0),
+        ));
+        let mut permissions = MapPermissionProvider::new();
+        permissions.set(allowed, COMMAND_PERMISSION, Tristate::True);
+        host.server_mut()
+            .set_permission_provider(Box::new(permissions));
+
+        send_to_permitted(&mut host, "Tick #1 lasted 150 ms.");
+
+        assert!(host.server().broadcasts().is_empty());
+        let allowed_player = host.server().mock_player(allowed).unwrap();
+        assert_eq!(allowed_player.sent_components().len(), 1);
+        assert_eq!(
+            allowed_player.sent_components()[0].to_plain_text(),
+            "Tick #1 lasted 150 ms."
+        );
+        assert!(
+            host.server()
+                .mock_player(denied)
+                .unwrap()
+                .sent_components()
+                .is_empty()
+        );
     }
 }

@@ -8,8 +8,9 @@
 use crate::command::{USAGE, canonical_subcommand};
 use crate::engine::SparkEngine;
 use crate::monitor::cpu::CPU_WINDOWS;
-use crate::monitor::tick::ReportPredicate;
+use crate::monitor::tick::{Report, ReportPredicate};
 use crate::sampler::settings::{MIN_TIMEOUT_MS, RECOMMENDED_TIMEOUT_MS, SamplerSettings};
+use crate::sdk_plugin::TRUSTED_PERMISSION;
 use crate::{
     CommandReply, CommandRequest, Error, ReplyLine, SamplerMode, StatWindow, ThreadGrouper,
     ThreadSelector, Tone, format, format::units,
@@ -118,6 +119,15 @@ fn push_cpu_line(reply: &mut CommandReply, label: &str, average: impl Fn(StatWin
 }
 
 fn push_tickmonitor(engine: &mut SparkEngine, request: &CommandRequest, reply: &mut CommandReply) {
+    if !request.sender.trusted {
+        push_error(
+            reply,
+            Error::Message(format!(
+                "You do not have permission to use the tick monitor (requires {TRUSTED_PERMISSION})."
+            )),
+        );
+        return;
+    }
     if engine.tick_monitor_active() {
         engine.disable_tick_monitor();
         reply.broadcast = true;
@@ -152,6 +162,13 @@ fn push_tickmonitor(engine: &mut SparkEngine, request: &CommandRequest, reply: &
     };
 
     engine.enable_tick_monitor(predicate);
+    engine.suppress_tick_monitor_started_report();
+    let started = Report::Started {
+        baseline_ticks: engine.config().tick_monitor_baseline_ticks,
+    };
+    for line in started.lines() {
+        reply.push(line);
+    }
 }
 
 fn push_profiler(engine: &mut SparkEngine, request: &CommandRequest, reply: &mut CommandReply) {
@@ -167,6 +184,18 @@ fn push_profiler(engine: &mut SparkEngine, request: &CommandRequest, reply: &mut
     } else {
         argument
     };
+
+    let mutates_profiler = matches!(action, Some("start" | "stop" | "upload" | "cancel"))
+        || (action.is_none() && !request.flags.is_empty());
+    if mutates_profiler && !request.sender.trusted {
+        push_error(
+            reply,
+            Error::Message(format!(
+                "You do not have permission to use the profiler (requires {TRUSTED_PERMISSION})."
+            )),
+        );
+        return;
+    }
 
     match action {
         Some("info") => push_profiler_info(engine, reply),
@@ -543,15 +572,29 @@ mod tests {
     use crate::command::parse;
     use crate::monitor::memory;
     use crate::monitor::net::NetworkCounters;
-    use crate::monitor::tick::Report;
     use crate::sampler::source::ReplaySource;
     use crate::sampler::trie::Frame;
-    use crate::{CommandRequest, TickEvent};
+    use crate::{CommandRequest, CommandSender, TickEvent};
 
-    fn request(args: &[&str]) -> CommandRequest {
+    fn build(args: &[&str], trusted: bool) -> CommandRequest {
         let mut input = vec!["spark".to_owned()];
         input.extend(args.iter().map(|arg| (*arg).to_owned()));
-        parse::parse(&input).unwrap()
+        parse::parse_with_sender(
+            &input,
+            CommandSender {
+                name: "console".to_owned(),
+                trusted,
+            },
+        )
+        .unwrap()
+    }
+
+    fn request(args: &[&str]) -> CommandRequest {
+        build(args, true)
+    }
+
+    fn untrusted_request(args: &[&str]) -> CommandRequest {
+        build(args, false)
     }
 
     fn engine() -> SparkEngine {
@@ -641,21 +684,43 @@ VmRSS:\t   512000 kB
     }
 
     #[test]
-    fn enabling_announces_on_next_tick() {
+    fn enabling_replies_immediately_and_does_not_repeat_on_tick() {
         let mut engine = engine();
         let reply = engine.dispatch(&request(&["tickmonitor", "--threshold-tick", "80"]));
-        assert!(reply.lines.is_empty(), "reports flow through on_tick");
+        let output = reply.into_lines().join("\n");
+        assert!(output.contains("Tick monitor started."), "{output}");
         let reports = engine.on_tick(TickEvent {
             index: 201,
             started: 201 * 50_000_000,
             duration: Some(50.0),
         });
-        assert!(matches!(reports.as_slice(), [Report::Started { .. }]));
-        assert!(
-            reports[0].lines()[0]
-                .plain()
-                .contains("Tick monitor started.")
-        );
+        assert!(reports.is_empty(), "{reports:?}");
+    }
+
+    #[test]
+    fn untrusted_sender_cannot_control_tickmonitor_or_profiler() {
+        let mut engine = engine_with_source();
+        engine.dispatch(&request(&["tickmonitor"]));
+        assert!(engine.tick_monitor_active());
+
+        for args in [
+            &["tickmonitor"][..],
+            &["profiler", "start"][..],
+            &["profiler", "stop"][..],
+            &["profiler", "cancel"][..],
+        ] {
+            let output = text(engine.dispatch(&untrusted_request(args)));
+            assert!(
+                output.contains("do not have permission"),
+                "{args:?}: {output}"
+            );
+            assert!(output.contains(TRUSTED_PERMISSION), "{args:?}: {output}");
+        }
+        assert!(engine.tick_monitor_active());
+        assert!(engine.profiler_info().is_none());
+
+        let info = text(engine.dispatch(&untrusted_request(&["profiler"])));
+        assert!(info.contains("The profiler isn't running!"), "{info}");
     }
 
     #[test]
