@@ -13,7 +13,9 @@ use crate::{CommandRequest, CommandSender, Error, Result};
 pub const SUBCOMMANDS: &[&str] = &[
     "profiler",
     "tps",
+    "mspt",
     "health",
+    "census",
     "tickmonitor",
     "ping",
     "gc",

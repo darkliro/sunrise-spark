@@ -1,14 +1,13 @@
-//! Process and system memory: RSS, virtual, physical, swap, allocation rate.
+//! System and process memory: RSS, virtual, physical, swap, allocation rate.
 //!
 //! Ports spark's `SystemMemoryInfo` and `MemoryMonitor`
-//! (`monitor/memory/*.java`). The JVM reads MXBeans; here physical and swap
-//! figures come from `/proc/meminfo` and the process figures from
-//! `/proc/self/status`. Rust has no managed heap, so the allocation rate is the
-//! delta of the process RSS between polls.
+//! (`monitor/memory/*.java`). The host supplies counters through
+//! `ServerMetricsHost::memory_stats` or explicit [`MemoryMonitor::observe`]
+//! calls; this crate never reads process tables itself.
 
-use std::collections::BTreeMap;
+use sunrise_plugin_sdk::server_metrics::MemoryStats;
 
-use crate::{Nanos, Result};
+use crate::Nanos;
 
 /// System-wide memory figures in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,61 +48,6 @@ pub struct MemorySample {
     pub virtual_size: u64,
     /// RSS growth in bytes per second since the previous poll.
     pub allocation_rate: f64,
-}
-
-/// Parses `/proc/meminfo`, preferring `MemAvailable` when the kernel exposes it.
-pub fn parse_proc_meminfo(contents: &str) -> MemoryInfo {
-    let mut values = BTreeMap::new();
-    for line in contents.lines() {
-        let Some((label, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let Some(value) = rest
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        values.insert(label, value.saturating_mul(1024));
-    }
-
-    let available = values.get("MemAvailable").copied().unwrap_or_else(|| {
-        ["MemFree", "Buffers", "Cached", "SReclaimable"]
-            .iter()
-            .filter_map(|label| values.get(label))
-            .sum()
-    });
-    MemoryInfo {
-        total_physical: values.get("MemTotal").copied().unwrap_or(0),
-        available_physical: available,
-        total_swap: values.get("SwapTotal").copied().unwrap_or(0),
-        free_swap: values.get("SwapFree").copied().unwrap_or(0),
-    }
-}
-
-/// Parses `VmRSS` and `VmSize` out of `/proc/self/status`.
-pub fn parse_status(contents: &str) -> ProcessMemory {
-    let mut memory = ProcessMemory::default();
-    for line in contents.lines() {
-        let Some((label, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let Some(value) = rest
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(|value| value.saturating_mul(1024))
-        else {
-            continue;
-        };
-        match label {
-            "VmRSS" => memory.rss = value,
-            "VmSize" => memory.virtual_size = value,
-            _ => {}
-        }
-    }
-    memory
 }
 
 /// One process's memory footprint, polled along with system memory.
@@ -148,18 +92,22 @@ impl MemoryMonitor {
         sample
     }
 
-    /// Reads `/proc/meminfo` and `/proc/self/status`.
-    #[cfg(target_os = "linux")]
-    pub fn poll(&mut self, at: Nanos) -> Result<MemorySample> {
-        let info = parse_proc_meminfo(&std::fs::read_to_string("/proc/meminfo")?);
-        let process = parse_status(&std::fs::read_to_string("/proc/self/status")?);
-        Ok(self.observe(at, info, process))
-    }
-
-    /// Procfs memory figures are only available on Linux.
-    #[cfg(not(target_os = "linux"))]
-    pub fn poll(&mut self, _at: Nanos) -> Result<MemorySample> {
-        Err(crate::Error::Unsupported("process memory counters"))
+    /// Maps host `MemoryStats` counters into a monitor sample.
+    pub fn observe_host(&mut self, at: Nanos, stats: MemoryStats) -> MemorySample {
+        let info = MemoryInfo {
+            total_physical: stats.heap_max_bytes.max(stats.heap_used_bytes),
+            available_physical: stats
+                .heap_max_bytes
+                .max(stats.heap_used_bytes)
+                .saturating_sub(stats.heap_used_bytes),
+            total_swap: 0,
+            free_swap: 0,
+        };
+        let process = ProcessMemory {
+            rss: stats.heap_used_bytes,
+            virtual_size: stats.heap_committed_bytes,
+        };
+        self.observe(at, info, process)
     }
 }
 
@@ -167,55 +115,46 @@ impl MemoryMonitor {
 mod tests {
     use super::*;
 
-    const MEMINFO: &str = "\
-MemTotal:       16324548 kB
-MemFree:         1000000 kB
-MemAvailable:    8000000 kB
-Buffers:          200000 kB
-Cached:          3000000 kB
-SwapTotal:       2000000 kB
-SwapFree:        1500000 kB
-";
+    const INFO: MemoryInfo = MemoryInfo {
+        total_physical: 16_324_548 * 1024,
+        available_physical: 8_000_000 * 1024,
+        total_swap: 2_000_000 * 1024,
+        free_swap: 1_500_000 * 1024,
+    };
 
-    const STATUS: &str = "\
-Name:\tserver
-VmSize:\t  2048000 kB
-VmRSS:\t   512000 kB
-";
+    const PROCESS: ProcessMemory = ProcessMemory {
+        rss: 512_000 * 1024,
+        virtual_size: 2_048_000 * 1024,
+    };
 
     #[test]
-    fn parse_proc_meminfo() {
-        let info = super::parse_proc_meminfo(MEMINFO);
-        assert_eq!(info.total_physical, 16_324_548 * 1024);
-        assert_eq!(info.available_physical, 8_000_000 * 1024);
-        assert_eq!(info.used_physical(), (16_324_548 - 8_000_000) * 1024);
-        assert_eq!(info.total_swap, 2_000_000 * 1024);
-        assert_eq!(info.used_swap(), 500_000 * 1024);
-    }
-
-    #[test]
-    fn meminfo_falls_back_without_mem_available() {
-        let fixture = "MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 150 kB\nSReclaimable: 50 kB\n";
-        let info = super::parse_proc_meminfo(fixture);
-        assert_eq!(info.available_physical, 350 * 1024);
-    }
-
-    #[test]
-    fn rss_from_status() {
-        let process = parse_status(STATUS);
-        assert_eq!(process.rss, 512_000 * 1024);
-        assert_eq!(process.virtual_size, 2_048_000 * 1024);
+    fn usage_helpers() {
+        assert_eq!(INFO.used_physical(), (16_324_548 - 8_000_000) * 1024);
+        assert_eq!(INFO.used_swap(), 500_000 * 1024);
     }
 
     #[test]
     fn rate_from_deltas() {
         let mut monitor = MemoryMonitor::new();
-        let info = super::parse_proc_meminfo(MEMINFO);
-        let first = monitor.observe(0, info, parse_status(STATUS));
+        let first = monitor.observe(0, INFO, PROCESS);
         assert!((first.allocation_rate).abs() < f64::EPSILON);
 
-        let grown = parse_status("VmRSS:\t 513000 kB\n");
-        let second = monitor.observe(1_000_000_000, info, grown);
+        let grown = ProcessMemory {
+            rss: 513_000 * 1024,
+            ..PROCESS
+        };
+        let second = monitor.observe(1_000_000_000, INFO, grown);
         assert!((second.allocation_rate - 1024.0 * 1000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn host_stats_map_to_sample() {
+        let mut monitor = MemoryMonitor::new();
+        let sample = monitor.observe_host(0, MemoryStats::new(1024, 2048, 4096, 1024, 3, 15));
+        assert_eq!(sample.used_physical, 1024);
+        assert_eq!(sample.total_physical, 4096);
+        assert_eq!(sample.rss, 1024);
+        assert_eq!(sample.virtual_size, 2048);
+        assert_eq!(monitor.latest(), Some(sample));
     }
 }

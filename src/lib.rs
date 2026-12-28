@@ -30,6 +30,7 @@ pub mod sampler;
 pub mod sdk_plugin;
 pub mod stats;
 pub mod tick;
+pub mod world;
 
 pub use error::{Error, Result};
 

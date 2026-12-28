@@ -251,12 +251,12 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "8.1.2"
-source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.1.2#8b8ff298440acf096fef69845c4f9f19e2d97e90"
+version = "8.2.0"
+source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.2.0#502ab273b6bd09f9a992fa1461c814d712079fa9"
 
 [[package]]
 name = "sunrise-spark"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "nix",

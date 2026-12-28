@@ -1,13 +1,13 @@
 //! Per-interface network counters and rates.
 //!
-//! Ports spark's `NetworkMonitor` (`monitor/net/NetworkMonitor.java`). Counters
-//! come from `/proc/net/dev`; rates are counter deltas over the poll interval,
-//! averaged over spark's 15-minute window.
+//! Ports spark's `NetworkMonitor` (`monitor/net/NetworkMonitor.java`). Counter
+//! snapshots are supplied by the host; rates are deltas over the poll
+//! interval, averaged over spark's 15-minute window.
 
 use std::collections::BTreeMap;
 
+use crate::Nanos;
 use crate::stats::RollingWindow;
-use crate::{Nanos, Result};
 
 /// Polls per average slot: one minute, fifteen slots in the 15-minute window.
 pub const POLL_INTERVAL_SECONDS: u64 = 60;
@@ -30,53 +30,6 @@ pub struct NetworkRates {
     pub rx_packets_per_sec: f64,
     pub tx_bytes_per_sec: f64,
     pub tx_packets_per_sec: f64,
-}
-
-/// Whether an interface is ignored, mirroring spark's loopback and virtual
-/// adapter exclusions.
-pub fn should_skip_interface(name: &str) -> bool {
-    name == "lo" || name.starts_with("veth") || name.starts_with("br-")
-}
-
-/// Parses `/proc/net/dev`, skipping loopback and virtual interfaces.
-pub fn parse_proc_net_dev(contents: &str) -> BTreeMap<String, NetworkCounters> {
-    let mut interfaces = BTreeMap::new();
-    for line in contents.lines() {
-        let Some((name, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim();
-        if name.is_empty() || name == "Inter-|" || should_skip_interface(name) {
-            continue;
-        }
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() < 10 {
-            continue;
-        }
-        let parse = |index: usize| fields[index].parse::<u64>().ok();
-        let Some(rx_bytes) = parse(0) else {
-            continue;
-        };
-        let Some(rx_packets) = parse(1) else {
-            continue;
-        };
-        let Some(tx_bytes) = parse(8) else {
-            continue;
-        };
-        let Some(tx_packets) = parse(9) else {
-            continue;
-        };
-        interfaces.insert(
-            name.to_owned(),
-            NetworkCounters {
-                rx_bytes,
-                rx_packets,
-                tx_bytes,
-                tx_packets,
-            },
-        );
-    }
-    interfaces
 }
 
 #[derive(Debug, Clone)]
@@ -173,19 +126,6 @@ impl NetworkMonitor {
         self.latest = rates.clone();
         rates
     }
-
-    /// Reads `/proc/net/dev` and feeds it.
-    #[cfg(target_os = "linux")]
-    pub fn poll(&mut self, at: Nanos) -> Result<BTreeMap<String, NetworkRates>> {
-        let contents = std::fs::read_to_string("/proc/net/dev")?;
-        Ok(self.observe(at, parse_proc_net_dev(&contents)))
-    }
-
-    /// Procfs network counters are only available on Linux.
-    #[cfg(not(target_os = "linux"))]
-    pub fn poll(&mut self, _at: Nanos) -> Result<BTreeMap<String, NetworkRates>> {
-        Err(crate::Error::Unsupported("network counters"))
-    }
 }
 
 fn delta(current: u64, previous: u64) -> f64 {
@@ -195,14 +135,6 @@ fn delta(current: u64, previous: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const PROC_NET_DEV: &str = "\
-Inter-|   Receive                                                |  Transmit
- face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
-    lo:    1000      10    0    0    0     0          0         0     1000      10    0    0    0     0       0          0
-  eth0:    5000      40    0    0    0     0          0         0     7000      50    0    0    0     0       0          0
-veth12:     100       1    0    0    0     0          0         0      100       1    0    0    0     0       0          0
-";
 
     fn counters(rx_bytes: u64, tx_bytes: u64) -> BTreeMap<String, NetworkCounters> {
         BTreeMap::from([(
@@ -214,26 +146,6 @@ veth12:     100       1    0    0    0     0          0         0      100      
                 tx_packets: 1,
             },
         )])
-    }
-
-    #[test]
-    fn parse_proc_net_dev() {
-        let interfaces = super::parse_proc_net_dev(PROC_NET_DEV);
-        assert_eq!(interfaces.len(), 1);
-        let eth0 = interfaces.get("eth0").unwrap();
-        assert_eq!(eth0.rx_bytes, 5000);
-        assert_eq!(eth0.tx_bytes, 7000);
-        assert_eq!(eth0.rx_packets, 40);
-        assert_eq!(eth0.tx_packets, 50);
-    }
-
-    #[test]
-    fn skip_loopback_flag() {
-        assert!(should_skip_interface("lo"));
-        assert!(should_skip_interface("veth0abc"));
-        assert!(should_skip_interface("br-1234"));
-        assert!(!should_skip_interface("eth0"));
-        assert!(!super::parse_proc_net_dev(PROC_NET_DEV).contains_key("lo"));
     }
 
     #[test]

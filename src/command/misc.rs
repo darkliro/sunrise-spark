@@ -11,6 +11,7 @@ use crate::monitor::cpu::CPU_WINDOWS;
 use crate::monitor::tick::{Report, ReportPredicate};
 use crate::sampler::settings::{MIN_TIMEOUT_MS, RECOMMENDED_TIMEOUT_MS, SamplerSettings};
 use crate::sdk_plugin::TRUSTED_PERMISSION;
+use crate::world::census;
 use crate::{
     CommandReply, CommandRequest, Error, ReplyLine, SamplerMode, StatWindow, ThreadGrouper,
     ThreadSelector, Tone, format, format::units,
@@ -30,8 +31,10 @@ pub fn dispatch(engine: &mut SparkEngine, request: &CommandRequest) -> CommandRe
 
     match canonical_subcommand(sub) {
         Some("tps") => push_tps(engine, &mut reply),
+        Some("mspt") => push_mspt(engine, &mut reply),
         Some("tickmonitor") => push_tickmonitor(engine, request, &mut reply),
         Some("health") => push_health(engine, request, &mut reply),
+        Some("census") => push_census(engine, &mut reply),
         Some("gc") => {
             if sub.starts_with("gcmonitor") {
                 push_error(&mut reply, Error::Unsupported("GC monitoring"));
@@ -44,7 +47,7 @@ pub fn dispatch(engine: &mut SparkEngine, request: &CommandRequest) -> CommandRe
         }
         Some("heapsummary") => push_error(&mut reply, Error::Unsupported("heap summary")),
         Some("heapdump") => push_error(&mut reply, Error::Unsupported("heap dump")),
-        Some("ping") => push_ping(request, &mut reply),
+        Some("ping") => push_ping(engine, request, &mut reply),
         Some("activity") => {
             reply.push(ReplyLine::text("Activity log is empty."));
         }
@@ -97,6 +100,10 @@ fn push_tps(engine: &SparkEngine, reply: &mut CommandReply) {
         reply.push(ReplyLine::Empty);
     }
 
+    if let Some(host) = engine.host_telemetry().tick_stats.as_ref() {
+        push_host_tick_line(reply, host, stats.target_tps());
+    }
+
     reply.push(ReplyLine::text("CPU usage from last 10s, 1m, 15m:"));
     push_cpu_line(reply, "system", |window| {
         engine.cpu().system_average(window)
@@ -104,6 +111,159 @@ fn push_tps(engine: &SparkEngine, reply: &mut CommandReply) {
     push_cpu_line(reply, "process", |window| {
         engine.cpu().process_average(window)
     });
+}
+
+fn host_tps(stats: &sunrise_plugin_sdk::server_metrics::TickStats) -> f64 {
+    if stats.average_nanos == 0 {
+        0.0
+    } else {
+        1_000_000_000.0 / stats.average_nanos as f64
+    }
+}
+
+fn millis_from_nanos(nanos: u64) -> f64 {
+    nanos as f64 / 1_000_000.0
+}
+
+fn push_host_tick_line(
+    reply: &mut CommandReply,
+    stats: &sunrise_plugin_sdk::server_metrics::TickStats,
+    target_tps: u32,
+) {
+    let tps = format::tps(host_tps(stats), target_tps).plain();
+    reply.push(ReplyLine::text(format!(
+        "Host tick stats ({} samples): {} TPS avg, {:.1} mspt avg (min {:.1}, p50 {:.1}, p95 {:.1}, p99 {:.1}, max {:.1} ms)",
+        stats.sample_count,
+        tps,
+        millis_from_nanos(stats.average_nanos),
+        millis_from_nanos(stats.min_nanos),
+        millis_from_nanos(stats.p50_nanos),
+        millis_from_nanos(stats.p95_nanos),
+        millis_from_nanos(stats.p99_nanos),
+        millis_from_nanos(stats.max_nanos),
+    )));
+}
+
+fn push_mspt(engine: &SparkEngine, reply: &mut CommandReply) {
+    if let Some(host) = engine.host_telemetry().tick_stats.as_ref() {
+        reply.push(ReplyLine::text(format!(
+            "MSPT from host tick stats ({} samples):",
+            host.sample_count
+        )));
+        reply.push(ReplyLine::text(format!(
+            "  avg {:.1} ms | min {:.1} ms | p50 {:.1} ms | p95 {:.1} ms | p99 {:.1} ms | max {:.1} ms",
+            millis_from_nanos(host.average_nanos),
+            millis_from_nanos(host.min_nanos),
+            millis_from_nanos(host.p50_nanos),
+            millis_from_nanos(host.p95_nanos),
+            millis_from_nanos(host.p99_nanos),
+            millis_from_nanos(host.max_nanos),
+        )));
+    } else {
+        let stats = engine.stats();
+        if stats.duration_supported() {
+            reply.push(ReplyLine::text(
+                "Tick durations (min/med/95%ile/max ms) from last 10s, 1m, 5m:",
+            ));
+            for window in StatWindow::DURATION {
+                if let Some(summary) = stats.duration(window) {
+                    let mut segments = vec![(format!(" {}: ", window.label()), Tone::Gray)];
+                    append_line(
+                        &mut segments,
+                        format::durations(&summary, stats.ideal_tick_ms()),
+                    );
+                    reply.push(ReplyLine::Segments(segments));
+                }
+            }
+        } else {
+            reply.push(ReplyLine::text(
+                "Tick duration data is not available on this platform.",
+            ));
+        }
+    }
+
+    let recent = &engine.host_telemetry().recent_ticks;
+    if !recent.is_empty() {
+        let samples: Vec<String> = recent
+            .iter()
+            .take(5)
+            .map(|sample| {
+                format!(
+                    "#{} {:.1}ms",
+                    sample.tick,
+                    millis_from_nanos(sample.duration_nanos)
+                )
+            })
+            .collect();
+        reply.push(ReplyLine::text(format!(
+            "Recent tick samples (newest first): {}",
+            samples.join(", ")
+        )));
+    }
+}
+
+fn push_census(engine: &SparkEngine, reply: &mut CommandReply) {
+    let host = engine.host_telemetry();
+    let totals = census::totals(&host.census);
+    if totals.worlds == 0 && host.memory.is_none() {
+        reply.push(ReplyLine::text(
+            "Census data is not available on this platform.",
+        ));
+        return;
+    }
+
+    if totals.worlds > 0 {
+        reply.push(ReplyLine::text(format!(
+            "World Census ({} world(s)):",
+            totals.worlds
+        )));
+        for hotspot in census::rank_hotspots(&host.census, usize::MAX) {
+            reply.push(ReplyLine::text(format!(
+                "  {}: {} chunks ({} ticket), {} entities, {} block entities ({:.2} entities/chunk)",
+                hotspot.world.as_str(),
+                hotspot.census.loaded_chunks,
+                hotspot.census.ticket_chunks,
+                hotspot.census.entity_count,
+                hotspot.census.block_entity_count,
+                hotspot.entities_per_chunk,
+            )));
+        }
+        reply.push(ReplyLine::text(format!(
+            "Total: {} chunks, {} entities, {} block entities ({:.2} entities/chunk)",
+            totals.loaded_chunks,
+            totals.entities,
+            totals.block_entities,
+            totals.entities_per_chunk(),
+        )));
+        let hotspots: Vec<String> = census::rank_hotspots(&host.census, 3)
+            .into_iter()
+            .map(|hotspot| {
+                format!(
+                    "{} ({} entities, {:.2}/chunk)",
+                    hotspot.world.as_str(),
+                    hotspot.census.entity_count,
+                    hotspot.entities_per_chunk
+                )
+            })
+            .collect();
+        if !hotspots.is_empty() {
+            reply.push(ReplyLine::text(format!(
+                "Hotspots: {}",
+                hotspots.join("; ")
+            )));
+        }
+    }
+
+    if let Some(memory) = host.memory.as_ref() {
+        reply.push(ReplyLine::text(format!(
+            "Memory: {} used, {} committed, {} max (GC {} / {} ms)",
+            units::bytes(memory.heap_used_bytes as i64),
+            units::bytes(memory.heap_committed_bytes as i64),
+            units::bytes(memory.heap_max_bytes as i64),
+            memory.gc_count,
+            memory.gc_time_millis,
+        )));
+    }
 }
 
 fn push_cpu_line(reply: &mut CommandReply, label: &str, average: impl Fn(StatWindow) -> f64) {
@@ -442,18 +602,46 @@ fn seconds(millis: f64) -> u64 {
     (millis / 1000.0).max(0.0) as u64
 }
 
-fn push_ping(request: &CommandRequest, reply: &mut CommandReply) {
+fn push_ping(engine: &SparkEngine, request: &CommandRequest, reply: &mut CommandReply) {
+    let monitor = engine.ping();
     let players = request.flag_all("player");
     if players.is_empty() {
-        reply.push(ReplyLine::text(
-            "Ping data is not available on this platform.",
-        ));
+        match monitor.average() {
+            Some(average) => {
+                reply.push(ReplyLine::text(format!(
+                    "Average ping (15m): {} ms",
+                    format::ping(average).plain()
+                )));
+                for (name, average) in monitor.averages() {
+                    reply.push(ReplyLine::text(format!(
+                        "  {name}: {} ms",
+                        format::ping(average).plain()
+                    )));
+                }
+            }
+            None => {
+                reply.push(ReplyLine::text(
+                    "Ping data is not available on this platform.",
+                ));
+            }
+        }
         return;
     }
     for player in players {
-        reply.push(ReplyLine::text(format!(
-            "Ping data is not available for '{player}'."
-        )));
+        match monitor.player_average(player) {
+            Some(average) => {
+                let name = monitor.player_name(player).unwrap_or(player);
+                reply.push(ReplyLine::text(format!(
+                    "Ping for {name}: {} ms",
+                    format::ping(average).plain()
+                )));
+            }
+            None => {
+                reply.push(ReplyLine::text(format!(
+                    "Ping data is not available for '{player}'."
+                )));
+            }
+        }
     }
 }
 
@@ -477,6 +665,10 @@ fn push_health_report(engine: &SparkEngine, request: &CommandRequest, reply: &mu
         "TPS (5s): {}",
         format::tps(stats.tps(StatWindow::Sec5), stats.target_tps()).plain()
     )));
+    let host = engine.host_telemetry();
+    if let Some(host_stats) = &host.tick_stats {
+        push_host_tick_line(reply, host_stats, stats.target_tps());
+    }
 
     match engine.memory().latest() {
         Some(memory) => {
@@ -501,6 +693,14 @@ fn push_health_report(engine: &SparkEngine, request: &CommandRequest, reply: &mu
         None => {
             reply.push(ReplyLine::text("Memory: unavailable"));
         }
+    }
+
+    if !host.census.worlds.is_empty() {
+        let totals = census::totals(&host.census);
+        reply.push(ReplyLine::text(format!(
+            "Census: {} chunks, {} entities across {} world(s)",
+            totals.loaded_chunks, totals.entities, totals.worlds
+        )));
     }
 
     if request.has_flag("network") {
@@ -541,6 +741,12 @@ fn push_help(reply: &mut CommandReply) {
         "  tps            View TPS, tick durations and CPU usage",
     ));
     reply.push(ReplyLine::text(
+        "  mspt           View tick duration percentiles from host metrics",
+    ));
+    reply.push(ReplyLine::text(
+        "  census         View world chunks, entities and hotspots",
+    ));
+    reply.push(ReplyLine::text(
         "  tickmonitor    Toggle slow-tick reporting",
     ));
     reply.push(ReplyLine::text(
@@ -570,7 +776,7 @@ mod tests {
 
     use super::*;
     use crate::command::parse;
-    use crate::monitor::memory;
+    use crate::monitor::memory::{MemoryInfo, ProcessMemory};
     use crate::monitor::net::NetworkCounters;
     use crate::sampler::source::ReplaySource;
     use crate::sampler::trie::Frame;
@@ -618,20 +824,17 @@ mod tests {
     }
 
     fn polled_engine() -> SparkEngine {
-        const MEMINFO: &str = "\
-MemTotal:       16324548 kB
-MemAvailable:    8000000 kB
-SwapTotal:       2000000 kB
-SwapFree:        1500000 kB
-";
-        const STATUS: &str = "\
-VmSize:\t  2048000 kB
-VmRSS:\t   512000 kB
-";
-
         let mut engine = engine();
-        let info = memory::parse_proc_meminfo(MEMINFO);
-        let process = memory::parse_status(STATUS);
+        let info = MemoryInfo {
+            total_physical: 16_324_548 * 1024,
+            available_physical: 8_000_000 * 1024,
+            total_swap: 2_000_000 * 1024,
+            free_swap: 1_500_000 * 1024,
+        };
+        let process = ProcessMemory {
+            rss: 512_000 * 1024,
+            virtual_size: 2_048_000 * 1024,
+        };
         engine.memory_mut().observe(0, info, process);
 
         let counters = |rx: u64| {

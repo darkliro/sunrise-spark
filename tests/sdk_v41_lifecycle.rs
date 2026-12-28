@@ -71,7 +71,7 @@ fn spark_plugin_boots_serves_commands_and_tears_down() -> SdkResult<()> {
     assert!(
         health
             .iter()
-            .any(|line| line.starts_with("Memory: ") && !line.contains("unavailable")),
+            .any(|line| line.starts_with("Memory: ") && line.contains("unavailable")),
         "{health:?}"
     );
     assert!(

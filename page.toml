@@ -1,24 +1,28 @@
 name = "Sunrise Spark"
-summary = "Performance diagnostics for Sunrise with TPS/MSPT metrics, slow-tick alerts and system health reports."
+summary = "Performance diagnostics for Sunrise with host metrics, census hotspots, ping stats, slow-tick alerts and health reports."
 description = """
 Performance diagnostics for Sunrise servers: TPS/MSPT statistics, tick-monitor alerts, health reports and command-driven inspection.
 
 ## Features
 
 - Rolling TPS windows (5 s / 10 s / 1 min / 5 min / 15 min) and tick-duration percentiles
+- Host `ServerMetricsHost` telemetry: tick stats, memory, world census, recent ticks
+- World census totals and hotspots, and a live admin observability panel
+- 15-minute player ping monitor and `/spark ping`
 - Slow-tick monitor with configurable threshold, cooldown-throttled alerts and operator-only delivery
-- System health monitors for memory, CPU, disk and network polled every 10 seconds
-- Profiler and world census report an explicit unsupported error until host hooks exist
-- Activity log surface present in commands
+- No procfs reads; monitors accept host-fed snapshots
+- Profiler reports an explicit unsupported error until host stack hooks exist
 - `SparkService` registered in the host `ServiceRegistry`
 
 ## Commands
 
-- `/spark tps` (alias `/tps`) — TPS windows and MSPT summaries
+- `/spark tps` (alias `/tps`) — TPS windows, host tick stats and CPU usage
+- `/spark mspt` — host MSPT percentiles and recent tick samples
+- `/spark census` — world chunks, entities and hotspots
 - `/spark tickmonitor [--threshold-tick <ms>]` — toggle or configure slow-tick monitor
 - `/spark health [show]` — server health report
 - `/spark profiler <start|stop|info|cancel>` — sampling profiler control
-- `/spark ping`, `/spark gc`, `/spark activity`
+- `/spark ping [--player <name>]`, `/spark gc`, `/spark activity`
 
 ## Requirements
 

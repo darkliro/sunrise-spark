@@ -9,11 +9,16 @@
 
 use std::time::Instant;
 
+use sunrise_plugin_sdk::server_metrics::{
+    MemoryStats, ServerMetricsHost, ServerTickSample, TickStats, WorldCensus,
+};
+
 use crate::command::misc;
 use crate::monitor::cpu::CpuMonitor;
 use crate::monitor::disk::DiskMonitor;
 use crate::monitor::memory::MemoryMonitor;
 use crate::monitor::net::NetworkMonitor;
+use crate::monitor::ping::PingMonitor;
 use crate::monitor::tick::{Report, ReportPredicate, TickMonitor};
 use crate::sampler::runner::{ProfileResult, ProfilerInfo, SamplerRunner};
 use crate::sampler::settings::SamplerSettings;
@@ -28,6 +33,32 @@ pub const DEFAULT_TICK_MONITOR_BASELINE_TICKS: u32 = 120;
 
 /// Minimum time between slow-tick alerts so sustained lag cannot flood chat.
 pub const TICK_ALERT_COOLDOWN_NANOS: Nanos = 1_000_000_000;
+
+/// Maximum recent tick samples mirrored from the host for commands and panels.
+pub const RECENT_TICK_LIMIT: usize = 120;
+
+/// Latest telemetry pulled from the host's `ServerMetricsHost` seam.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostTelemetry {
+    pub tick_stats: Option<TickStats>,
+    pub recent_ticks: Vec<ServerTickSample>,
+    pub memory: Option<MemoryStats>,
+    pub census: WorldCensus,
+}
+
+impl HostTelemetry {
+    /// Snapshots every read-only telemetry method of a host.
+    pub fn from_host(host: &mut dyn ServerMetricsHost) -> Self {
+        let tick_stats = host.tick_stats();
+        let tick_stats = (tick_stats.sample_count > 0).then_some(tick_stats);
+        Self {
+            tick_stats,
+            recent_ticks: host.tick_times_nanos(RECENT_TICK_LIMIT),
+            memory: host.memory_stats(),
+            census: host.world_census(),
+        }
+    }
+}
 
 /// Runtime configuration the host may override before enabling the engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,6 +93,8 @@ pub struct SparkEngine {
     memory: MemoryMonitor,
     disk: DiskMonitor,
     net: NetworkMonitor,
+    ping: PingMonitor,
+    host: HostTelemetry,
     profiler: SamplerRunner,
     epoch: Instant,
 }
@@ -92,6 +125,8 @@ impl SparkEngine {
             memory: MemoryMonitor::new(),
             disk: DiskMonitor::new(),
             net: NetworkMonitor::new(),
+            ping: PingMonitor::new(),
+            host: HostTelemetry::default(),
             profiler: SamplerRunner::new(),
             epoch: Instant::now(),
             config,
@@ -259,12 +294,39 @@ impl SparkEngine {
         self.epoch.elapsed().as_secs_f64() * 1000.0
     }
 
-    /// Runs the 1 Hz monitor poll the host schedules.
-    pub fn poll_monitors(&mut self, at: Nanos) {
-        self.cpu.poll(at);
-        let _ = self.memory.poll(at);
+    /// Applies a host telemetry snapshot and updates the derived monitors.
+    pub fn apply_host_telemetry(&mut self, telemetry: HostTelemetry) {
+        if let Some(memory) = &telemetry.memory {
+            let at = self.epoch.elapsed().as_nanos() as u64;
+            self.memory.observe_host(at, memory.clone());
+        }
+        self.host = telemetry;
+    }
+
+    /// The latest telemetry mirrored from `ServerMetricsHost`.
+    pub fn host_telemetry(&self) -> &HostTelemetry {
+        &self.host
+    }
+
+    /// Records one player ping sample in milliseconds.
+    pub fn record_ping(&mut self, player: impl Into<String>, ping_ms: f64) {
+        let player = player.into();
+        self.ping.observe(&player, ping_ms);
+    }
+
+    /// The rolling 15-minute ping monitor.
+    pub fn ping(&self) -> &PingMonitor {
+        &self.ping
+    }
+
+    pub fn ping_mut(&mut self) -> &mut PingMonitor {
+        &mut self.ping
+    }
+
+    /// Runs the scheduled monitor poll; host telemetry arrives via
+    /// [`Self::apply_host_telemetry`] and disk usage via `statvfs`.
+    pub fn poll_monitors(&mut self, _at: Nanos) {
         let _ = self.disk.poll();
-        let _ = self.net.poll(at);
     }
 
     /// Routes one parsed command through `command::misc::dispatch`.

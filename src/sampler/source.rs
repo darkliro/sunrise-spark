@@ -1,10 +1,10 @@
-//! Stack sources: deterministic replay fixtures, the in-process Linux sampler
-//! and `perf script` ingestion.
+//! Stack sources: deterministic replay fixtures, the in-process sampler and
+//! `perf script` ingestion.
 //!
 //! `StackSource` is the seam that lets every downstream feature work before a
-//! real signal handler exists. The in-process implementation enumerates
-//! threads honestly but cannot unwind stacks yet; it returns an explicit
-//! `Unsupported` error rather than fabricating frames.
+//! real signal handler exists. The in-process implementation accepts an
+//! explicit host thread list and reports `Unsupported` when asked to discover
+//! threads or unwind stacks rather than fabricating results.
 
 use std::collections::VecDeque;
 
@@ -14,7 +14,7 @@ use crate::{Error, Result, SamplerEngine};
 /// One thread as reported by a source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadInfo {
-    /// Process-local thread id (`/proc/self/task/<tid>`).
+    /// Process-local thread id.
     pub id: u64,
     pub name: String,
 }
@@ -116,9 +116,9 @@ impl StackSource for ReplaySource {
 
 /// In-process sampler.
 ///
-/// Thread enumeration reads `/proc/self/task/*/comm` on Linux. Stack capture
-/// (SIGPROF + `.eh_frame` unwinding, see `docs/perf-platform.md` §1) is not
-/// implemented; the source reports that instead of returning empty stacks.
+/// Hosts supply the thread list with [`InProcessSource::from_threads`]; thread
+/// discovery and stack capture are not implemented and return explicit
+/// `Unsupported` errors instead of inventing results.
 #[derive(Debug, Clone, Default)]
 pub struct InProcessSource {
     threads: Option<Vec<ThreadInfo>>,
@@ -146,46 +146,11 @@ impl StackSource for InProcessSource {
         if let Some(threads) = &self.threads {
             return Ok(threads.clone());
         }
-        read_proc_threads()
+        Err(Error::Unsupported("in-process thread enumeration"))
     }
 
     fn sample(&mut self) -> Result<Option<ThreadSample>> {
         Err(Error::Unsupported("in-process stack unwinding"))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn read_proc_threads() -> Result<Vec<ThreadInfo>> {
-    let entries = std::fs::read_dir("/proc/self/task")?;
-    let mut threads = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        let Ok(contents) = std::fs::read_to_string(entry.path().join("comm")) else {
-            continue;
-        };
-        threads.push(parse_comm(id, &contents));
-    }
-    threads.sort_by_key(|thread| thread.id);
-    Ok(threads)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_proc_threads() -> Result<Vec<ThreadInfo>> {
-    Err(Error::Unsupported("in-process thread enumeration"))
-}
-
-/// Parses one `/proc/self/task/<tid>/comm` file, newline included.
-fn parse_comm(id: u64, contents: &str) -> ThreadInfo {
-    ThreadInfo {
-        id,
-        name: contents.trim().to_owned(),
     }
 }
 
@@ -459,17 +424,6 @@ worker 4243/4243 [003] 1234.569890: 100000 cpu-clock:
         let text = "not a header\n        orphan frame\n";
         let source = PerfScriptSource::parse(text).unwrap();
         assert_eq!(source.remaining(), 0);
-    }
-
-    #[test]
-    fn in_process_reads_fixture_comm() {
-        assert_eq!(
-            parse_comm(7, "main\n"),
-            ThreadInfo {
-                id: 7,
-                name: "main".to_owned()
-            }
-        );
     }
 
     #[test]

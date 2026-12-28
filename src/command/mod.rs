@@ -17,7 +17,9 @@ pub fn canonical_subcommand(name: &str) -> Option<&'static str> {
     Some(match name {
         "profiler" | "sampler" => "profiler",
         "tps" | "cpu" => "tps",
+        "mspt" | "tickduration" | "tickdurations" => "mspt",
         "health" | "healthreport" => "health",
+        "census" | "worldcensus" | "world" => "census",
         "tickmonitor" | "tickmonitoring" => "tickmonitor",
         "activity" | "activitylog" | "log" => "activity",
         "gc" | "gcmonitor" | "gcmonitoring" => "gc",
@@ -29,5 +31,4 @@ pub fn canonical_subcommand(name: &str) -> Option<&'static str> {
 }
 
 /// The subcommand names listed by `/spark` with no arguments, in spark's order.
-pub const USAGE: &str =
-    "Usage: /spark <profiler|tps|health|tickmonitor|ping|gc|heapsummary|heapdump|activity>";
+pub const USAGE: &str = "Usage: /spark <profiler|tps|mspt|health|census|tickmonitor|ping|gc|heapsummary|heapdump|activity>";

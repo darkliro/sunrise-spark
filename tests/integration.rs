@@ -105,9 +105,21 @@ fn tps_and_health_commands_answer_from_fed_ticks() {
 }
 
 #[test]
-fn poll_monitors_populates_health_report() {
+fn host_memory_metrics_populate_health_report() {
+    use sunrise_plugin_sdk::server_metrics::MemoryStats;
+
     let mut engine = SparkEngine::new();
-    engine.poll_monitors(0);
+    engine.apply_host_telemetry(sunrise_spark::engine::HostTelemetry {
+        memory: Some(MemoryStats::new(
+            512 * 1024 * 1024,
+            768 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            256 * 1024 * 1024,
+            2,
+            8,
+        )),
+        ..Default::default()
+    });
     engine.poll_monitors(1_000_000_000);
     let health = engine.dispatch(&request(&["health", "show"])).into_lines();
     assert!(
