@@ -5,4 +5,3 @@
 //! `flamegraph` are explicit extensions for offline and CI use.
 
 pub mod folded;
-pub mod json;

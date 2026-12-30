@@ -138,6 +138,14 @@ impl SparkEngine {
         &self.config
     }
 
+    /// Applies a new configuration, resetting tick statistics when the target rate changes.
+    pub fn reconfigure(&mut self, config: EngineConfig) {
+        if config.target_tps != self.config.target_tps {
+            self.stats = TickStatistics::new(config.target_tps);
+        }
+        self.config = config;
+    }
+
     /// Records a completed tick and returns any reports it triggered.
     pub fn on_tick(&mut self, event: TickEvent) -> Vec<Report> {
         self.stats.on_tick(event);

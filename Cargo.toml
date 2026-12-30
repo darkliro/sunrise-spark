@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }
 thiserror = "2"
+toml = "1"
 
 prost = { version = "0.14", optional = true }
 prost-types = { version = "0.14", optional = true }

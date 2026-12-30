@@ -59,6 +59,7 @@ pub const FLAGS: &[(&str, FlagKind)] = &[
     ("without-gc", FlagKind::Bool),
     ("comment", FlagKind::Value),
     ("compress", FlagKind::Value),
+    ("file", FlagKind::Value),
     ("id", FlagKind::Value),
     ("interval", FlagKind::Value),
     ("only-ticks-over", FlagKind::Value),

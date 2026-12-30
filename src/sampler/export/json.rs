@@ -89,12 +89,12 @@ pub fn export(tree: &SampleTree, options: JsonOptions) -> Result<String> {
         .map_err(|error| Error::Message(format!("failed to encode flamegraph JSON: {error}")))
 }
 
-fn node(name: String, node: &SampleNode, options: JsonOptions) -> JsonNode {
+fn node(name: String, sample: &SampleNode, options: JsonOptions) -> JsonNode {
     JsonNode {
         name,
-        value: scaled(time_of(node, options.window), options.sample_weight),
-        times: node.times().clone(),
-        children: node
+        value: scaled(time_of(sample, options.window), options.sample_weight),
+        times: sample.times().clone(),
+        children: sample
             .children()
             .map(|(frame, child)| node(frame_label(frame), child, options))
             .collect(),

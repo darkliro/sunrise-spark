@@ -22,6 +22,7 @@ use sunrise_plugin_sdk::folia::FoliaTaskId;
 use sunrise_plugin_sdk::plugin::{ApiVersion, PluginMeta};
 
 pub mod command;
+pub mod config;
 pub mod engine;
 pub mod error;
 pub mod format;
@@ -29,6 +30,7 @@ pub mod monitor;
 pub mod sampler;
 pub mod sdk_plugin;
 pub mod stats;
+pub mod storage;
 pub mod tick;
 pub mod world;
 

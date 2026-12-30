@@ -48,7 +48,12 @@ pub fn export(tree: &SampleTree, options: FoldedOptions) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-fn walk(node: &SampleNode, path: &mut Vec<String>, lines: &mut Vec<String>, options: FoldedOptions) {
+fn walk(
+    node: &SampleNode,
+    path: &mut Vec<String>,
+    lines: &mut Vec<String>,
+    options: FoldedOptions,
+) {
     for (frame, child) in node.children() {
         path.push(frame_label(frame));
         let time = match options.window {
@@ -85,10 +90,7 @@ mod tests {
         let mut tree = SampleTree::new();
         tree.insert_thread(
             "main",
-            &[
-                Frame::new("app", "inner"),
-                Frame::new("app", "outer"),
-            ],
+            &[Frame::new("app", "inner"), Frame::new("app", "outer")],
             0,
             6.0,
         );
@@ -164,6 +166,6 @@ mod tests {
         tree.insert(&[Frame::new("app", "a;b")], 0, 1.0);
         let output = export(&tree, FoldedOptions::default()).unwrap();
         assert!(output.contains("app::a_b 1"), "{output}");
-        assert_eq!(output.matches(';').count(), 1, "{output}");
+        assert!(!output.contains(';'), "{output}");
     }
 }
